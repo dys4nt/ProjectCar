@@ -1,0 +1,121 @@
+#pragma once
+#include <Arduino.h>
+
+namespace Motion {
+// L298N 신호 핀은 그대로 두고, 채널별로 연결된 바퀴를 지정한다.
+constexpr uint8_t EN_A = 5, IN_1 = 3, IN_2 = 4;
+constexpr uint8_t EN_B = 6, IN_3 = 2, IN_4 = 7;
+constexpr bool SWAP_MOTOR_CHANNELS = true;  // true: A=오른쪽, B=왼쪽. false: A=왼쪽, B=오른쪽
+constexpr bool REVERSE_LEFT = true, REVERSE_RIGHT = true;
+constexpr uint8_t LINE_PINS[] = {A2, A1, A0};  // 진행 방향 기준 좌·중·우
+constexpr int LINE_THRESHOLD[] = {200, 200, 200};  // 바닥과 테이프의 측정값 중간
+constexpr bool BLACK_IS_HIGH = true;
+// 차체를 위에서 본 실측값. 좌우는 C 기준, 전후는 제자리 회전 중심 기준이다.
+constexpr uint8_t LINE_LEFT_MM = 70, LINE_RIGHT_MM = 40;  // L–C, C–R
+constexpr uint8_t LINE_CENTER_AHEAD_MM = 160, TAPE_WIDTH_MM = 50;
+constexpr bool LEFT_HAS_GAP = LINE_LEFT_MM > TAPE_WIDTH_MM;
+constexpr bool RIGHT_OVERLAPS = LINE_RIGHT_MM < TAPE_WIDTH_MM;
+static_assert(LINE_RIGHT_MM > 0 && LINE_LEFT_MM >= LINE_RIGHT_MM &&
+              LINE_LEFT_MM <= 3 * LINE_RIGHT_MM, "Check L-C and C-R spacing");
+static_assert(TAPE_WIDTH_MM > 0 && LINE_CENTER_AHEAD_MM > TAPE_WIDTH_MM, "Check tape and axle");
+
+constexpr int DRIVE_PWM = 145, SPIN_PWM = 150, CREEP_PWM = 115;
+constexpr int LEFT_TRIM = 0, RIGHT_TRIM = 0;  // 한쪽이 느리면 해당 값 증가
+
+// run1 미로 구간에서만 사용한다.
+constexpr int MAZE_DRIVE_PWM = 160;          // 흰 바닥 출발 및 직선
+constexpr int MAZE_EDGE_PWM = 160;           // 바깥 센서가 검정이거나 보정량이 클 때
+constexpr int MAZE_GAP_PWM = 130;            // 선이 잠깐 끊겼을 때
+constexpr int MAZE_MIN_PWM = 120;            // 전진 중 바퀴별 하한. 제동과 제자리 회전에는 적용하지 않음
+constexpr uint16_t MAZE_LEG_TIMEOUT_MS = 30000;  // 교차로 사이 최대 주행 시간
+static_assert(0 < MAZE_MIN_PWM && MAZE_MIN_PWM <= MAZE_GAP_PWM &&
+              MAZE_GAP_PWM <= DRIVE_PWM && DRIVE_PWM <= MAZE_EDGE_PWM &&
+              MAZE_EDGE_PWM <= MAZE_DRIVE_PWM && MAZE_DRIVE_PWM <= 255,
+              "Check maze forward speeds");
+constexpr int MAZE_STEER_DIVISOR = 2;         // 좌우 센서 차이를 나누는 값. 작을수록 민감
+constexpr int MAZE_STRAIGHT_LIMIT = 12;      // 중앙만 검정일 때 직진으로 보는 최대 보정량
+constexpr int MAZE_STEER_LIMIT = 85;          // 한쪽만 검정일 때 바퀴별 최대 PWM 보정량
+constexpr int MAZE_CENTER_LIMIT = 35;         // 중앙도 검정이거나 모두 흰색일 때의 보정 한도
+constexpr uint16_t MAZE_BRANCH_MS = 48;       // 중앙과 같은 쪽 센서가 함께 검정인 최소 시간
+constexpr uint16_t MAZE_RIGHT_BRANCH_MS = MAZE_BRANCH_MS + (RIGHT_OVERLAPS ? 10 : 0);
+constexpr uint16_t MAZE_BRANCH_LEAD_MS = 75;  // 한쪽 단독 감지 후 분기로 볼 수 있는 중앙 합류 시한
+constexpr uint16_t MAZE_CORNER_GAP_MS = 90;   // 한쪽 검정 이후 ㄱ자 확정 전 중앙 복귀 대기
+constexpr int MAZE_LEFT_HOLD_PWM = 70;        // 왼쪽만 본 뒤 센서 사이에서 유지할 보정량의 상한
+constexpr uint16_t MAZE_ARM_WINDOW_MS = 85;   // 같은 교차로의 반대쪽 가지를 확인하는 시간
+constexpr uint16_t MAZE_LEFT_ADVANCE_MS = 80;  // 정면 T자를 제외한 좌회전 전 추가 직진
+constexpr uint16_t MAZE_T_EARLY_MS = 50;     // 정면 T자에서만 회전축 정렬을 이만큼 앞당긴다.
+constexpr uint16_t MAZE_T_CLEAR_MS = 60;     // 양쪽 가지 뒤 세 센서가 모두 흰색인지 확인
+static_assert(MAZE_STEER_DIVISOR > 0 && MAZE_CENTER_LIMIT > 0 &&
+              MAZE_CENTER_LIMIT <= MAZE_STEER_LIMIT && MAZE_STEER_LIMIT < DRIVE_PWM,
+              "Check maze steering settings");
+
+// 미로와 격자에서 공통 사용. 시간은 모터가 움직인 시간만 센다.
+constexpr uint8_t RIGHT_BRANCH_PERCENT = 95;  // C와 R에 각각 기록한 최대 대비의 최소 비율(%)
+constexpr uint16_t AXLE_ALIGN_MS = 660;    // PWM 145에서 교차선 첫 감지부터 회전축 정렬까지의 초기 추정
+constexpr uint16_t AXLE_MIN_MS = 480, AXLE_MAX_MS = 850;  // 테이프 통과 시간으로 추정한 값의 범위
+static_assert(AXLE_MIN_MS <= AXLE_ALIGN_MS && AXLE_ALIGN_MS <= AXLE_MAX_MS, "Check axle timing");
+static_assert(MAZE_T_EARLY_MS < AXLE_MIN_MS && MAZE_T_CLEAR_MS > 0, "Check T-junction timing");
+constexpr uint16_t JUNCTION_RECHECK_MS = 100; // 가지 시작 후에도 중앙이 보였으면 직진선 재확인
+constexpr uint8_t JUNCTION_SEARCH_DEG = 12;  // C가 160 mm 앞에서 좌우 약 33 mm를 확인
+constexpr uint16_t TURN_90_MS = 900;      // PWM 150에서 실측한 초기 90도 회전 시간
+constexpr uint8_t TURN_AVG_SAMPLES = 5;   // 방향·출력별로 보관할 최근 정상 회전 수
+static_assert(TURN_AVG_SAMPLES >= 2 && TURN_AVG_SAMPLES <= 10, "Check turn history size");
+constexpr uint16_t TURN_DROPOUT_MS = 8;  // 회전 중 중앙 센서의 짧은 신호 누락 허용
+// run1 회전 실패 시 현재 방향을 기준으로 ±8°, ±16°, ±24°까지 제자리 탐색한다.
+constexpr uint8_t TURN_SEARCH_TRIES = 3;     // 0이면 추가 탐색 끄기
+constexpr uint8_t TURN_SEARCH_STEP_DEG = 8;  // 한 번 더 시도할 때마다 넓히는 각도
+static_assert(TURN_SEARCH_STEP_DEG > 0 &&
+              uint16_t(TURN_SEARCH_TRIES) * TURN_SEARCH_STEP_DEG <= 45,
+              "Keep the last turn search within 45 degrees");
+// run1 막다른 길 전용. 아래 시간은 정지 시간을 제외한 회전 시작 시점 기준이다.
+constexpr int UTURN_PWM = 170;              // 유턴 및 복귀선 중앙 정렬 전용
+constexpr uint16_t UTURN_MIN_MS = 160UL * TURN_90_MS / 90;  // 초기 160도 상당, 기본 1,600 ms
+constexpr uint16_t UTURN_TIMEOUT_MS = 3600;  // 복귀선 탐색 한도
+constexpr uint16_t UTURN_EDGE_GRACE_MS = 600;  // 한도 직전 선을 감지한 경우에만 추가 허용
+constexpr uint16_t UTURN_DROPOUT_MS = 20;   // 유턴 중 센서 신호가 잠깐 끊기는 경우
+static_assert(UTURN_PWM > 0 && UTURN_PWM <= 255, "Check U-turn PWM");
+static_assert(TURN_90_MS > 0 && UTURN_MIN_MS < 2UL * TURN_90_MS &&
+              UTURN_MIN_MS < UTURN_TIMEOUT_MS && UTURN_DROPOUT_MS < UTURN_EDGE_GRACE_MS,
+              "Check dead-end turn timing");
+constexpr uint16_t PARK_DRIVE_MS = 1250;  // 주차장 입구 교차로 중심부터 뒷바퀴가 들어갈 때까지
+constexpr uint16_t PARK_END_MS = 200;     // 주차 테이프 끝에서 허용할 마지막 직진 시간
+constexpr uint16_t END_CONFIRM_MS = 140;  // 일반 직선에서 세 센서가 모두 흰색이면 제자리 탐색
+// 유효한 왼쪽 코너 후보만 이 시간만큼 기다린다. 일반 막다른 길은 END_CONFIRM_MS를 쓴다.
+constexpr uint16_t MAZE_LEFT_GAP_MS = uint32_t(MAZE_CORNER_GAP_MS) * LINE_LEFT_MM / LINE_RIGHT_MM;
+constexpr uint8_t LINE_SEARCH_DEG = 28;  // 회전축 앞 160 mm의 C가 좌우 약 75 mm를 훑는다.
+constexpr uint16_t GRID_ARM_WINDOW_MS = 100;  // 십자에서 좌·우 센서가 검출되는 최대 시간차
+constexpr uint16_t GRID_RIGHT_CONFIRM_MS = 48;  // C와 R이 같은 직선을 읽을 수 있을 때의 확인 시간
+constexpr uint16_t LEG_TIMEOUT_MS = 13000;
+static_assert(MAZE_CORNER_GAP_MS < END_CONFIRM_MS && MAZE_RIGHT_BRANCH_MS < AXLE_MIN_MS &&
+              MAZE_LEFT_GAP_MS < AXLE_MIN_MS && RIGHT_BRANCH_PERCENT <= 100,
+              "Check maze junction timing");
+
+enum Arrival : uint8_t { JUNCTION, DEAD_END, FAILED, LEG_TIMEOUT, NO_START_LINE };
+extern bool leftExit, straightExit, rightExit;
+void stop();  // 양쪽 H-bridge 동적 제동
+struct LineReading {
+  int value[3];
+  uint8_t mask;
+  int contrast(uint8_t i) const;
+  int mazeCorrection() const;  // 기본 조향 PWM. 양수는 왼쪽, 음수는 오른쪽
+};
+// 모터 극성을 반영하기 전의 좌우 바퀴 PWM. 센서 측정이 없는 추가 전진에서만 line이 비어 있다.
+using DriveLogger = void (*)(const __FlashStringHelper *phase, const LineReading *line, int left, int right);
+void begin(DriveLogger logger = nullptr);
+LineReading readLine();  // 원시값과 검정 판정은 같은 세 번의 ADC 측정에서 얻는다.
+uint8_t lineMask();  // 좌=4, 중=2, 우=1
+bool approachLine();  // 첫 검은 선까지 양쪽 바퀴를 같은 기본 PWM으로 구동
+Arrival followToNode(bool deadEnds, bool guard = false, bool afterStraight = false);
+bool advanceBeforeLeft();  // 미로에서 좌회전할 때만 회전축을 조금 더 전진시킨다.
+enum TurnKind : uint8_t { LEFT_90, RIGHT_90, MAZE_180, GRID_180 };
+struct TurnStats {
+  uint16_t averageMs, targetMs;  // 최근 측정 평균(기록이 없으면 0), 다음 회전의 예상 시간
+  uint8_t count;
+};
+TurnStats turnStats(TurnKind kind);
+void resetTurnTimings();
+// +1 우회전, -1 좌회전, 2 유턴, 0 직진. mazeEnd는 미로 끝에서만 유턴 재탐색을 허용한다.
+bool turn(int8_t quarters, bool mazeEnd = false);
+bool recoverTurn();  // 미로 회전 실패 후 제자리에서 중앙선 재탐색
+bool park();  // 주차장 입구 교차로 중심에서 주차장 쪽으로 정렬한 후 호출
+}

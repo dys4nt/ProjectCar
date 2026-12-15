@@ -1,0 +1,25 @@
+#pragma once
+
+#include <Arduino.h>
+
+namespace Survey {
+  // 두 센서의 TRIG는 D12에 함께 연결하고, ECHO는 각자 별도 입력으로 읽는다.
+  constexpr uint8_t TRIG_PIN = 12, FRONT_ECHO_PIN = 10, RIGHT_ECHO_PIN = 13;
+  // 오른쪽 센서는 앞바퀴 앞에서 옆을 본다. 교차로 중심선을 벗어나므로 정면으로 재확인한다.
+  constexpr uint8_t RIGHT_FORWARD_MM = 110;  // 회전축에서 오른쪽 초음파 센서 중심까지
+  constexpr bool RIGHT_AT_FRONT = RIGHT_FORWARD_MM > 0;
+  // 각 센서 표면에서 잰 거리다. 센서가 앞으로 나온 길이는 옆 방향 거리에 더하지 않는다.
+  constexpr uint8_t FRONT_WALL_CM = 45, FRONT_OBJECT_CM = 48;
+  constexpr uint8_t RIGHT_WALL_CM = 50, RIGHT_OBJECT_CM = 53;
+  constexpr uint8_t UNCERTAINTY_CM = 3;
+  constexpr uint8_t BRAKE_CM = 14;
+
+  void begin();
+  // 정차 중 진단. 양수=거리(cm), 0=측정 범위 밖, -1=Echo 응답 오류.
+  void readRanges(int16_t &frontCm, int16_t &rightCm);
+  // Start centred on TR, facing west. True means parked, including a partial survey.
+  bool run(bool parkingOnly, uint8_t &blocked, uint8_t &objects);
+}
+
+// Used by Motion on forward transits. A false return requests an immediate stop.
+bool pathClear();
