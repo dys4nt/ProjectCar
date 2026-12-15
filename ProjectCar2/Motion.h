@@ -98,6 +98,16 @@ constexpr uint16_t MAZE_LEFT_GAP_MS = uint32_t(MAZE_CORNER_GAP_MS) * LINE_LEFT_M
 constexpr uint8_t LINE_SEARCH_DEG = 28;  // 회전축 앞 160 mm의 C가 좌우 약 75 mm를 훑는다.
 constexpr uint16_t GRID_ARM_WINDOW_MS = 100;  // 십자에서 좌·우 센서가 검출되는 최대 시간차
 constexpr uint16_t GRID_RIGHT_CONFIRM_MS = 48;  // C와 R이 같은 직선을 읽을 수 있을 때의 확인 시간
+// 구간 3 직각 회전. 좌우 바퀴의 부호는 반대로 유지하며 같은 크기로 가속한다.
+constexpr int GRID_PIVOT_PWM = 134;            // 출발 및 늦게 잡힌 선 정렬 시 PWM
+constexpr uint16_t GRID_PIVOT_EXTRA_MS = 360;  // 선행 센서가 확인됐을 때만 허용하는 추가 시간
+constexpr uint16_t GRID_LOCK_AFTER_MS = TURN_90_MS * 5 / 4;  // 정상 우회전의 C 복귀(약 1100 ms) 이후
+constexpr uint16_t GRID_LOCK_MS = 55;          // 저속 회전 중 C 단독 검정 유지 시간
+constexpr uint16_t GRID_EXIT_MS = 600;         // 격자 출발 직후 빠른 라인 복구를 적용할 구간
+constexpr uint16_t GRID_EXIT_GAP_MS = 40;      // 출발 직후 선이 끊겼을 때 전진 한도
+static_assert(GRID_PIVOT_PWM > 0 && GRID_PIVOT_PWM <= SPIN_PWM &&
+              GRID_LOCK_MS > TURN_DROPOUT_MS && GRID_LOCK_MS < GRID_PIVOT_EXTRA_MS &&
+              GRID_EXIT_GAP_MS <= END_CONFIRM_MS, "Check grid pivot settings");
 constexpr uint16_t LEG_TIMEOUT_MS = 13000;
 static_assert(MAZE_CORNER_GAP_MS < END_CONFIRM_MS && MAZE_RIGHT_BRANCH_MS < AXLE_MIN_MS &&
               MAZE_LEFT_GAP_MS < AXLE_MIN_MS && RIGHT_BRANCH_PERCENT <= 100,
