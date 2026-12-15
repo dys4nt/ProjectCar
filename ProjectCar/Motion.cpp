@@ -39,6 +39,8 @@ struct TurnHistory {
   }
 };
 TurnHistory history[GRID_180 + 1] = {};
+uint16_t lastMazeLeftMs = 0;  // 방금 끝난 좌회전의 실측치. 재탐색으로 끝난 경우는 0.
+bool rejectedFirstUBranch = false;  // 첫 유턴 때 걸러낸 가지를 후속 좌우 탐색에서도 구분한다.
 
 uint16_t initialTurnMs(TurnKind kind, uint16_t quarterMs) {
   if (kind == MAZE_180) return 2UL * quarterMs * SPIN_PWM / UTURN_PWM;
@@ -60,6 +62,7 @@ TurnStats turnStats(TurnKind kind) {
 
 void resetTurnTimings() {
   for (TurnHistory &h : history) h = TurnHistory{};
+  lastMazeLeftMs = 0;
 }
 
 int LineReading::contrast(uint8_t i) const {
@@ -107,7 +110,12 @@ void drive(int left, int right, int minimum = 0,
   // 속도 보정과 극성은 차체 좌우 기준으로 적용한 뒤 실제 채널로 보낸다.
   wheel(EN_A, IN_1, IN_2, SWAP_MOTOR_CHANNELS ? rightSignal : leftSignal);
   wheel(EN_B, IN_3, IN_4, SWAP_MOTOR_CHANNELS ? leftSignal : rightSignal);
-  if (phase && driveLogger) driveLogger(phase, line, left, right);
+  if (!left && !right) return;  // 제동은 즉시 완료한다.
+  // HC-06 송신 시간을 기존 제어 루프의 2 ms 대기에 포함한다.
+  const uint32_t before = motionTime();
+  if (driveLogger) driveLogger(phase, line, left, right);
+  const uint32_t spent = motionTime() - before;
+  if (spent < 2) delay(2 - spent);
 }
 
 int lineError(const LineReading &line) {
@@ -237,7 +245,6 @@ SearchResult sweepForLine(int firstSpin, uint8_t degrees, bool guard, bool &wait
       }
       if (now - start >= duration) break;
       drive(spin, -spin, 0, F("FIND"), &line);
-      delay(2);
     }
   }
   stop();
@@ -268,14 +275,36 @@ SearchResult alignTurn(int spin, uint32_t halfWidthMs, uint16_t dropout, uint32_
       break;
     }
     drive(spin, -spin, 0, F("BACK"), &line);
-    delay(2);
   }
   stop();
   return NO_LINE;
 }
 
+// 제동 후 관성으로 다시 벗어났거나 한순간만 검정이었던 경우에는 탐색을 이어간다.
+SearchResult checkStoppedCenter() {
+  const uint32_t stopped = motionTime();
+  uint32_t stableSince = stopped;
+  bool stable = false;
+  for (;;) {
+    if (!serviceMotion()) return INTERRUPTED;
+    const uint32_t now = motionTime();
+    if (!(lineMask() & CENTER)) stable = false;
+    else if (!stable) { stable = true; stableSince = now; }
+    else if (now - stableSince >= CENTER_STABLE_MS) return FOUND;
+    if (now - stopped >= CENTER_STABLE_MS + UTURN_DROPOUT_MS) return NO_LINE;
+    delay(2);
+  }
+}
+
+// 첫 유턴 직후 오른쪽 가지는 출발점으로 이어진다. 이 가지 위에서 우측으로 끌리지 않게 한다.
+int mazeSteer(const LineReading &line, bool firstReturn) {
+  const int correction = line.mazeCorrection();
+  if (firstReturn && (line.mask & RIGHT) && correction < 0) return 0;
+  return correction;
+}
+
 Arrival centerJunction(uint32_t firstSideAt, uint8_t seenSides, bool requireCross, bool guard,
-                       bool timingTape = true) {
+                       bool timingTape = true, bool firstReturn = false) {
   // 가지 판정 전까지 MAZE_EDGE_PWM으로 온 거리를 DRIVE_PWM 기준 시간으로 환산한다.
   const uint32_t leadMs = requireCross ? 0 :
       (motionTime() - firstSideAt) * (MAZE_EDGE_PWM - DRIVE_PWM) / DRIVE_PWM;
@@ -350,10 +379,9 @@ Arrival centerJunction(uint32_t firstSideAt, uint8_t seenSides, bool requireCros
     }
     // 가지를 통과한 뒤에도 정렬이 끝날 때까지 직진선의 편차를 계속 보정한다.
     const bool steer = !requireCross && (!onArms || !(line.mask & SIDES));
-    const int correction = steer ? line.mazeCorrection() : 0;
+    const int correction = steer ? mazeSteer(line, firstReturn) : 0;
     drive(DRIVE_PWM - correction, DRIVE_PWM + correction, requireCross ? 0 : MAZE_MIN_PWM,
           tee ? F("TEE") : F("JCT"), &line);
-    delay(2);
   }
 }
 }
@@ -376,12 +404,14 @@ bool approachLine() {
   while (permitted(false)) {
     if (lineMask() != 0) return true;
     drive(MAZE_DRIVE_PWM, MAZE_DRIVE_PWM, MAZE_MIN_PWM);
-    delay(2);
   }
   return false;
 }
 
-Arrival followToNode(bool deadEnds, bool guard, bool afterStraight) {
+Arrival followToNode(bool deadEnds, bool guard, bool afterStraight, bool firstReturn) {
+  // 오른쪽에 출발점이 있는 복귀 T자 다음은 왼쪽 갈림길이다.
+  // 그 사이 C와 R이 직선에 함께 걸쳐도 같은 오른쪽 가지를 두 번 세지 않는다.
+  const bool fromRight = deadEnds && afterStraight && rightExit && straightExit && !leftExit;
   leftExit = straightExit = rightExit = false;
   const uint32_t start = motionTime();
   const uint16_t timeLimit = deadEnds ? MAZE_LEG_TIMEOUT_MS : LEG_TIMEOUT_MS;
@@ -400,7 +430,8 @@ Arrival followToNode(bool deadEnds, bool guard, bool afterStraight) {
     }
     const LineReading line = readLine();
     const uint8_t sides = line.mask & SIDES;
-    if (afterStraight && !tracked && sides && (line.mask & CENTER)) {
+    const bool leavingRight = fromRight && line.mask == (CENTER | RIGHT);
+    if (!leavingRight && (afterStraight || firstReturn) && !tracked && sides && (line.mask & CENTER)) {
       maze.initialBranch = line.mask;
       maze.centerPeak = line.contrast(1);
     }
@@ -412,10 +443,11 @@ Arrival followToNode(bool deadEnds, bool guard, bool afterStraight) {
     bool rollStraight = false;
     // 미로를 직진으로 통과하면 전방 160 mm의 센서가 이미 다음 분기에 걸릴 수 있다.
     // 출발·회전 직후에는 직전 가지를 다시 세지 않도록 대기한다.
-    const bool departed = tracked && ((deadEnds && afterStraight) || now - start >= DEPART_MS);
+    const bool departed = tracked && ((deadEnds && (afterStraight || firstReturn)) ||
+                                      now - start >= DEPART_MS);
     if (departed && deadEnds) {
-      if (maze.confirmed(line, now, lastCenter, blank, blankAt))
-        return centerJunction(maze.firstAt, maze.sides, false, guard, !maze.initialBranch);
+      if (!leavingRight && maze.confirmed(line, now, lastCenter, blank, blankAt))
+        return centerJunction(maze.firstAt, maze.sides, false, guard, !maze.initialBranch, firstReturn);
     } else if (departed) {
       // 격자에서는 양쪽 가지가 모두 검출된 십자 교차로만 허용한다.
       const bool mixed = sides && (line.mask & CENTER) && (sides != RIGHT || maze.rightBranch(line));
@@ -443,7 +475,7 @@ Arrival followToNode(bool deadEnds, bool guard, bool afterStraight) {
     if (line.mask) {
       blank = false;
       if (deadEnds) {
-        lastCorrection = line.mazeCorrection();
+        lastCorrection = mazeSteer(line, firstReturn);
         const bool correcting = sides || abs(lastCorrection) > MAZE_STRAIGHT_LIMIT;
         const int speed = correcting ? MAZE_EDGE_PWM : MAZE_DRIVE_PWM;
         drive(speed - lastCorrection, speed + lastCorrection, MAZE_MIN_PWM,
@@ -482,7 +514,6 @@ Arrival followToNode(bool deadEnds, bool guard, bool afterStraight) {
       const int speed = deadEnds ? (maze.sides ? MAZE_EDGE_PWM : MAZE_GAP_PWM) : CREEP_PWM;
       drive(speed - correction, speed + correction, deadEnds ? MAZE_MIN_PWM : 0, F("GAP"), &line);
     }
-    delay(2);
   }
 }
 
@@ -492,134 +523,304 @@ bool advanceBeforeLeft() {
   while (motionTime() - start < MAZE_LEFT_ADVANCE_MS) {
     if (!permitted(false)) return false;
     drive(DRIVE_PWM, DRIVE_PWM, MAZE_MIN_PWM, F("ADV"));
-    delay(2);
   }
   stop();
   return true;
 }
 
-bool turn(int8_t quarters, bool mazeEnd) {
+bool findFirstStraight() {
+  // 180도를 지나친 경우 직진선이 왼쪽에 있다. 출발점 방향(오른쪽 90도)은 찾지 않는다.
+  bool waitForWhite = false;
+  return sweepForLine(-SPIN_PWM, FIRST_T_SEARCH_DEG, false, waitForWhite) == FOUND;
+}
+
+// 첫 T자의 짧은 막다른 길에서는 돌아갈 선이 출발점 쪽 가지와 이어져 보일 수 있다.
+// 일반 유턴처럼 계속 돌거나, 놓친 위치에서 다시 바깥쪽으로 탐색하지 않는다.
+bool turnAtFirstEnd(bool left, int16_t &recenterMs) {
+  stop();
+  if (!serviceMotion()) return false;
+  const TurnStats previous = turnStats(MAZE_180);
+  const uint16_t nominal = initialTurnMs(MAZE_180, TURN_90_MS);
+  // 같은 주행에서 바로 앞의 90도 실측으로 배터리·노면 변화에 따른 속도 차이를 확인한다.
+  const uint32_t recent = initialTurnMs(MAZE_180, lastMazeLeftMs);
+  uint32_t target = previous.targetMs;
+  if (recent) {
+    // 과거 기록과 6% 넘게 차이 나면 옛 기록으로 복귀선 탐색이 밀리지 않게 한다.
+    const bool shifted = target * 100 < recent * 94 || target * 100 > recent * 106;
+    target = shifted ? recent : (target + recent) / 2;
+  }
+  const bool slow = recent > nominal * 110UL / 100;
+  const uint32_t ceiling = nominal * (slow ? 125UL : 110UL) / 100;
+  target = constrain(target, uint32_t(nominal * 80UL / 100), ceiling);
+  const uint32_t low = target * FIRST_U_MIN_DEG / 180;
+  const uint32_t high = target * FIRST_U_MAX_DEG / 180;
+  // A1이 반경 160 mm에서 50 mm를 지나려면 약 18도, 즉 유턴 시간의 약 10%가 걸린다.
+  const uint32_t tapeMs = target * TAPE_WIDTH_MM * 57 / (180UL * LINE_CENTER_AHEAD_MM);
+  const uint32_t slowLimit = target * 103 / FIRST_U_SLOW_PCT;  // 가속·샘플링 여유 3%
+  const int spin = left ? -UTURN_PWM : UTURN_PWM;
+  // atan(70/160) ≈ 24°, atan(40/160) ≈ 14°. 회전 방향 쪽 센서가 먼저 선에 닿는다.
+  const uint8_t leading = left ? LEFT : RIGHT;
+  const uint8_t leadDeg = left ? 24 : 14;
+  const uint32_t start = motionTime();
+  uint32_t position = 0;
+  rejectedFirstUBranch = false;
+  for (uint8_t pass = 0; pass <= FIRST_U_PASSES; ++pass) {
+    const bool reverse = pass & 1;
+    const int power = reverse ? -spin : spin;
+    const uint32_t origin = position;
+    // 시간으로 추정한 현재 위치에서 출발한다. 마지막 탐색은 180도 쪽에서 끝낸다.
+    const bool finalSweep = pass && (pass == FIRST_U_PASSES || rejectedFirstUBranch);
+    const uint32_t end = finalSweep ? target : (reverse ? low - tapeMs : high);
+    const uint32_t span = reverse ? origin - end : end - origin;
+    const uint32_t legStart = motionTime();
+    bool cleared = false, hit = false, leadingOn = false;
+    uint32_t hitAt = 0, lastHit = 0, leadAt = 0;
+    uint16_t gapPct = 0;
+    for (;;) {
+      if (!serviceMotion()) { stop(); return false; }
+      const uint32_t now = motionTime();
+      const uint32_t elapsed = now - legStart;
+      position = reverse ? origin - elapsed : origin + elapsed;
+      // 시간 초과나 정렬 실패 시에도 이미 돈 각도를 다시 돌지 않는다. 시계 방향이 양수다.
+      recenterMs = (left ? -1 : 1) * (int16_t(target) - int16_t(position));
+      if (now - start >= UTURN_TIMEOUT_MS) { stop(); return false; }
+      const LineReading line = readLine();
+      const bool center = line.mask & CENTER;
+      if (!center && (pass || elapsed >= target * 120 / 180)) cleared = true;
+      if (!pass) {
+        if (!leadingOn && (line.mask & leading)) leadAt = elapsed;
+        leadingOn = line.mask & leading;
+      }
+      if (cleared && center) {
+        if (!hit) {
+          hitAt = elapsed;
+          // 예상 A1 진입각은 180° - 9°. 선행 센서와 A1 간 시간차를 이론값의 %로 환산한다.
+          // 같은 선을 지났으면 속도가 바뀌어도 약 100%다. 방향을 바꾼 뒤에는 쓰지 않는다.
+          if (leadAt) gapPct = (hitAt - leadAt) * 17100UL / (hitAt * leadDeg);
+        }
+        hit = true;
+        lastHit = elapsed;
+      }
+
+      const bool paired = gapPct >= 93 && gapPct <= 111;
+      const bool early = gapPct > 111 && gapPct <= 135;
+      const bool late = gapPct >= 72 && gapPct < 93;
+      bool atLimit = elapsed >= span;
+      if (!pass && atLimit && FIRST_U_SLOW_PCT < 100) {
+        // 20% 느리면 예상 196도에 실제로는 약 157도다. R이 막 들어올 때라
+        // 반 폭만 더 훑고, 최근 옆 센서 신호가 있으면 A1까지의 시간차를 기다린다.
+        if (!hit) {
+          const bool recentSide = leadAt && elapsed - leadAt <= slowLimit * (leadDeg + 4) / 180;
+          atLimit = elapsed >= (recentSide ? slowLimit : high + tapeMs / 2);
+        } else if ((paired && hitAt >= target) || (early && hitAt + tapeMs / 2 >= low)) {
+          // 늦게 들어온 선은 반대쪽 경계까지 읽어 폭을 검증한다.
+          atLimit = elapsed >= slowLimit + tapeMs || elapsed - hitAt >= 2 * tapeMs;
+        }
+      }
+
+      const bool complete = hit && elapsed - lastHit > UTURN_DROPOUT_MS;
+      if (hit && (complete || atLimit)) {
+        const uint32_t width = lastHit - hitAt;
+        const bool broad = 2 * width > 3 * tapeMs;
+        const bool regular = complete && !broad;
+        uint32_t mid = hitAt + (regular ? width : tapeMs) / 2;
+        // 150도 부근의 가지와 복귀선이 붙어 있으면 180도에 가장 가까운 검정 구간에 맞춘다.
+        if (!pass && broad && hitAt + tapeMs < target) {
+          const uint32_t wanted = !complete && center ? target * 175 / 180 : target;
+          mid = constrain(wanted, hitAt + tapeMs / 2, lastHit - tapeMs / 2);
+        }
+        const uint32_t aim = reverse ? origin - mid : origin + mid;
+        // 예상 범위 밖에서는 센서 순서와 테이프 폭이 모두 맞아야 한다.
+        // 150도에서 같은 폭을 지나면 약 12%, 210도에서는 약 8.5%가 된다.
+        const bool thin = width * 1000 < aim * 92;
+        const bool thick = width * 1000 > aim * 110;
+        const bool nearTarget = aim + tapeMs / 4 >= target && aim <= target + tapeMs / 4;
+        const bool wideEdge = nearTarget ? width * 1000 > aim * 114 : thick;
+        const bool conflict = !broad && ((early && (!complete || wideEdge)) ||
+                                         (late && (!complete || thin)));
+        // 역방향 제동과 넓은 교차선에서만 하한에 반 폭의 여유를 둔다.
+        const uint32_t lowerBound = reverse || broad ? low - tapeMs / 2 : low;
+        const bool inWindow = aim >= lowerBound && aim <= high &&
+                              (!broad || pass || hitAt > target * 130 / 180);
+        const bool verified = regular && paired && !thin && !thick;
+        const bool slowHit = verified && aim > high && aim <= slowLimit;
+        const bool fastHit = verified && aim < low && aim >= target * 80 / 100 &&
+                             gapPct <= 104 && width * 1000 <= aim * 100;
+        // 한 번 거른 가지를 역방향에서 단순히 시간만 보고 채택하지 않는다.
+        if (!pass && (conflict || (hitAt > target && (aim > high || atLimit)) ||
+                      (regular && width >= tapeMs / 3 && aim < low))) rejectedFirstUBranch = true;
+        if (width >= tapeMs / 3 && mid <= lastHit && !conflict && !(pass && rejectedFirstUBranch) &&
+            (inWindow || slowHit || fastHit)) {
+          stop();
+          const uint32_t braking = motionTime();
+          while (motionTime() - braking < FIRST_U_BRAKE_MS) {
+            if (!serviceMotion()) return false;
+            delay(2);
+          }
+          // 넓은 선에서도 실제로 지나온 거리만큼만 되돌아간다.
+          const uint32_t back = center && (lineMask() & CENTER) ? elapsed - mid : lastHit - mid;
+          const uint32_t alignStart = motionTime();
+          const SearchResult aligned = alignTurn(-power, back, UTURN_DROPOUT_MS, elapsed - mid + tapeMs);
+          recenterMs += (power > 0 ? 1 : -1) * int16_t(motionTime() - alignStart);
+          if (aligned != FOUND || checkStoppedCenter() != FOUND) return false;
+          if (!pass && !left && regular && inWindow && aim * 100 >= target * 95 &&
+              aim * 100 <= target * 105)
+            history[MAZE_180].record(aim, nominal, target);
+          return true;
+        }
+        hit = false;
+      }
+      if (atLimit) break;
+      drive(power, -power, 0, pass ? F("FIND") : elapsed >= high ? F("SLOW") : F("U180"), &line);
+    }
+    stop();
+    if (finalSweep) break;
+  }
+  return false;
+}
+
+bool turn(int8_t quarters, int16_t *recenterMs) {
   stop();
   if (!serviceMotion()) return false;
   if (quarters == 0) return true;
   if (quarters != 1 && quarters != -1 && quarters != 2) return false;
   const bool uTurn = quarters == 2;
-  bool seekingBack = mazeEnd && uTurn;
+  const bool mazeCorner = recenterMs != nullptr;
+  if (mazeCorner && uTurn) return false;
+  if (mazeCorner) lastMazeLeftMs = 0;
   const int direction = quarters < 0 ? -1 : 1;
-  int spin = direction * (seekingBack ? UTURN_PWM : SPIN_PWM);
-  const uint8_t leading = spin > 0 ? RIGHT : LEFT;
-  const uint8_t trailing = spin > 0 ? LEFT : RIGHT;
-  const TurnKind kind = uTurn ? (mazeEnd ? MAZE_180 : GRID_180)
-                              : (direction < 0 ? LEFT_90 : RIGHT_90);
+  const int spin = direction * SPIN_PWM;
+  const TurnKind kind = uTurn ? GRID_180 : (direction < 0 ? LEFT_90 : RIGHT_90);
   const TurnStats timing = turnStats(kind);
-  const uint32_t target = timing.targetMs;
+  // 과거 기록과 현재 속도가 크게 달라도 복귀선(180도)까지 탐색하지 않는다.
+  const uint32_t target = mazeCorner
+      ? constrain(timing.targetMs, TURN_90_MS * 96UL / 100, TURN_90_MS * 104UL / 100)
+      : timing.targetMs;
   // 예상 각도로 출발선과 유턴 도중의 90도 가지를 건너뛴다. 최종 정렬에는 A1이 필요하다.
   const uint16_t degrees = uTurn ? 180 : 90;
   const uint32_t gapAfter = target * (uTurn ? 120 : 15) / degrees;
   const bool learned = timing.count >= 2;
   const uint16_t acceptDeg = uTurn ? (learned ? 155 : 145) : (learned ? 70 : 55);
   const uint32_t acceptAfter = target * acceptDeg / degrees;
-  const uint32_t timeout = target * (uTurn ? 230 : 135) / degrees;
+  // 미로의 90도 회전은 돌아온 길(180도)을 후보로 삼지 않는다.
+  const uint32_t timeout = target * (uTurn ? 230 : mazeCorner ? 120 : 135) / degrees;
   // C가 회전 반경 160 mm에서 폭 50 mm를 통과하는 각도는 약 18도(폭 / 반경 × 57.3)다.
   const uint32_t tapeMs = target * TAPE_WIDTH_MM * 57 / (uint32_t(degrees) * LINE_CENTER_AHEAD_MM);
-  // ㄱ자에서 유턴으로 전환하면 처음 90도 방향의 기록을 기준으로 삼는다.
   const uint16_t initial = initialTurnMs(kind, TURN_90_MS);
-  const uint32_t basis = uTurn ? 2UL * TURN_90_MS : TURN_90_MS;
-  const uint32_t backAcceptAfter = target * UTURN_MIN_MS / basis;
-  const uint32_t earlyMargin = target > initial ? (target - initial) * UTURN_MIN_MS / (3 * basis) : 0;
   const uint32_t start = motionTime();
   bool cleared = false, onTarget = false;
-  uint32_t leadingAt = 0;
   uint32_t hitAt = 0, lastHitAt = 0, halfWidthMs = 0;
   for (;;) {
     if (!serviceMotion()) { stop(); return false; }
     const uint32_t elapsed = motionTime() - start;
-    if (!seekingBack && elapsed >= timeout) {
+    if (elapsed >= timeout) {
       // 일반 회전은 한도 안에 선의 중앙까지 도달한 것으로 보일 때만 뒤쪽 가장자리를 확인한다.
       const bool finishTape = onTarget && hitAt + tapeMs / 2 <= timeout && elapsed - timeout < tapeMs;
-      if ((!mazeEnd && !finishTape) || elapsed - timeout >= UTURN_EDGE_GRACE_MS) {
+      if (!finishTape) {
         stop();
+        if (mazeCorner) *recenterMs = direction * (int16_t(target) - int16_t(elapsed));
         return false;
       }
-      // 막다른 길을 ㄱ자로 오인했다면 같은 방향으로 유턴을 이어간다.
-      if (!onTarget) {
-        seekingBack = true;
-        spin = direction * UTURN_PWM;
-        cleared = false;
-      }
-    }
-    // 한도 직전 중앙 또는 회전 방향 쪽 센서가 선에 닿았다면 가장자리까지 확인한다.
-    const bool recentSide = leadingAt && elapsed - leadingAt <= UTURN_EDGE_GRACE_MS;
-    if (seekingBack && elapsed >= UTURN_TIMEOUT_MS &&
-        ((!onTarget && !recentSide) || elapsed - UTURN_TIMEOUT_MS >= UTURN_EDGE_GRACE_MS)) {
-      stop();
-      return false;
     }
     const LineReading line = readLine();
-    const uint8_t mask = line.mask;
-    const bool center = mask & CENTER;
+    const bool center = line.mask & CENTER;
     if (!center && elapsed >= gapAfter) cleared = true;
-    const uint16_t dropout = seekingBack ? UTURN_DROPOUT_MS : TURN_DROPOUT_MS;
     // 인정 시점보다 먼저 테이프에 진입해도 실제 앞쪽 가장자리를 기록한다.
     if (cleared && center) {
       if (!onTarget) hitAt = elapsed;
       onTarget = true;
       lastHitAt = elapsed;
-    } else if (onTarget && elapsed - lastHitAt > dropout) {
+    } else if (onTarget && elapsed - lastHitAt > TURN_DROPOUT_MS) {
       // 짧은 흰색 잡음은 넘기고 실제 검정 구간만 폭에 포함한다.
       const uint32_t width = lastHitAt - hitAt;
-      uint32_t earliest = seekingBack ? backAcceptAfter : acceptAfter;
-      // 차가 다시 빨라져도 정상 폭에 가까운 선은 놓치지 않도록 지연 보정의 1/3을 허용한다.
-      if (seekingBack && 4 * width >= 3 * tapeMs) earliest -= earlyMargin;
-      if (lastHitAt >= earliest + CENTER_STABLE_MS && width >= CENTER_STABLE_MS) {
+      if (lastHitAt >= acceptAfter + CENTER_STABLE_MS && width >= CENTER_STABLE_MS &&
+          (!mazeCorner || hitAt + width / 2 <= timeout)) {
         halfWidthMs = width / 2;
         break;
       }
       onTarget = false;
     }
-    if (seekingBack && cleared && !onTarget && !center) {
-      // 시계 방향이면 오른쪽 → 중앙 → 왼쪽 순서다. 중앙을 건너뛴 경우에만 되짚는다.
-      if (mask == leading) leadingAt = elapsed;
-      if (recentSide && mask == trailing && elapsed >= backAcceptAfter) {
-        halfWidthMs = 2 * CENTER_STABLE_MS;
-        break;
-      }
-    }
-    const __FlashStringHelper *phase = (uTurn || seekingBack) ? F("U180") :
-                                         (direction < 0 ? F("L90") : F("R90"));
+    const __FlashStringHelper *phase = uTurn ? F("U180") : (direction < 0 ? F("L90") : F("R90"));
     drive(spin, -spin, 0, phase, &line);
-    delay(2);
   }
   stop();
   const uint32_t reverseStart = motionTime();
-  const uint32_t reverseLimit = seekingBack ? 400UL + halfWidthMs : TURN_90_MS;
-  const uint16_t dropout = seekingBack ? UTURN_DROPOUT_MS : TURN_DROPOUT_MS;
-  const SearchResult result = alignTurn(-spin, halfWidthMs, dropout, reverseLimit);
+  const uint32_t forwardMs = reverseStart - start;
+  // 중앙 정렬 도중 선이 사라져도 출발한 방향(0도)까지 되돌리지 않는다.
+  const uint32_t reverseLimit = mazeCorner ? forwardMs - target / 2 : TURN_90_MS;
+  const SearchResult result = alignTurn(-spin, halfWidthMs, TURN_DROPOUT_MS, reverseLimit);
   if (result == FOUND) {
-    // 되돌아온 시간은 제외한다. 측면 신호만 있거나 두 출력이 섞인 유턴은 학습하지 않는다.
-    if (onTarget && (!seekingBack || uTurn)) {
-      history[kind].record(hitAt + halfWidthMs, initial, timing.targetMs);
-    }
+    history[kind].record(hitAt + halfWidthMs, initial, timing.targetMs);
+    if (mazeCorner && kind == LEFT_90) lastMazeLeftMs = hitAt + halfWidthMs;
     return true;
   }
-  if (!seekingBack || result == INTERRUPTED) return false;
-
-  // 유턴 정렬에서만 신호를 놓친 경우, 방금 되돌린 범위를 원래 방향으로 한 번 더 훑는다.
-  const uint32_t retryMs = motionTime() - reverseStart;
-  return alignTurn(spin, halfWidthMs, dropout, retryMs) == FOUND;
+  if (mazeCorner && result != INTERRUPTED) {
+    const uint32_t backMs = motionTime() - reverseStart;
+    *recenterMs = direction * (int16_t(target) - int16_t(forwardMs) + int16_t(backMs));
+  }
+  return false;
 }
 
-bool recoverTurn() {
-  // A1이 검정에 고정된 경우를 걸러내기 위해 흰색 이후 다시 잡힌 검정만 인정한다.
+bool recoverTurn(int16_t recenterMs, bool uTurn) {
+  // 직전 회전과 같은 출력으로 목표 방향까지 한 번만 복귀한다.
+  const uint32_t start = motionTime();
+  const int power = uTurn ? UTURN_PWM : SPIN_PWM;
+  const int spin = recenterMs > 0 ? power : -power;
   bool waitForWhite = true;
-  for (uint8_t attempt = 0; attempt < TURN_SEARCH_TRIES; ++attempt) {
-    const uint8_t degrees = (attempt + 1) * TURN_SEARCH_STEP_DEG;
-    const SearchResult result = sweepForLine(SPIN_PWM, degrees, false, waitForWhite);
-    if (result == FOUND) return true;
-    if (result == INTERRUPTED) return false;
+  while (motionTime() - start < uint16_t(abs(recenterMs))) {
+    if (!permitted(false)) return false;
+    const LineReading line = readLine();
+    if (!(line.mask & CENTER)) waitForWhite = false;
+    drive(spin, -spin, 0, F("FIND"), &line);
   }
   stop();
-  return false;
+  // 목표 방향을 0으로 두고 양쪽을 훑는다. 각 왕복의 오차가 누적되지 않도록
+  // 매번 실제 구동 시간을 더하고 빼며, 최대 폭에서는 같은 범위를 계속 반복한다.
+  uint8_t degrees = TURN_SEARCH_STEP_DEG;
+  int16_t edge = uint32_t(TURN_90_MS) * degrees / 90;
+  constexpr int16_t branchMs = uint32_t(TURN_90_MS) * 30 / 90;
+  constexpr int16_t halfTapeMs = uint32_t(TURN_90_MS) * TAPE_WIDTH_MM * 57 / (180UL * LINE_CENTER_AHEAD_MM);
+  int16_t offset = 0;
+  int8_t direction = 1;
+  uint32_t previous = motionTime(), hitAt = 0;
+  bool hit = false;
+  for (;;) {
+    if (!permitted(false)) return false;
+    const uint32_t now = motionTime();
+    offset += direction * int16_t(now - previous);
+    previous = now;
+    const LineReading line = readLine();
+    if (!(line.mask & CENTER)) {
+      waitForWhite = false;
+      hit = false;
+    } else if (!hit && uTurn && rejectedFirstUBranch &&
+               abs(abs(offset + direction * halfTapeMs) - branchMs) <= halfTapeMs) {
+      // 앞서 잘못된 가지를 감지했다면 150°·210° 부근의 검정은 다시 채택하지 않는다.
+      // 검정 진입점에서 회전 방향으로 반 폭을 더해 중심을 추정하고 다음 흰색까지 기다린다.
+      waitForWhite = true;
+    } else if (!waitForWhite) {
+      if (!hit) hitAt = now;
+      hit = true;
+      if (now - hitAt >= CENTER_STABLE_MS) {
+        stop();
+        const SearchResult result = checkStoppedCenter();
+        if (result == FOUND) return true;
+        if (result == INTERRUPTED) return false;
+        hit = false;
+        previous = motionTime();  // 정지 확인 시간은 회전량에서 제외
+        continue;
+      }
+    }
+    if (direction > 0 && offset >= edge) {
+      direction = -1;
+    } else if (direction < 0 && offset <= -edge) {
+      direction = 1;
+      const int next = degrees + TURN_SEARCH_STEP_DEG;
+      degrees = next < TURN_SEARCH_MAX_DEG ? next : TURN_SEARCH_MAX_DEG;
+      edge = uint32_t(TURN_90_MS) * degrees / 90;
+    }
+    drive(direction * SPIN_PWM, -direction * SPIN_PWM, 0, F("FIND"), &line);
+  }
 }
 
 bool park() {
@@ -639,7 +840,6 @@ bool park() {
       stop();
       return false;
     }
-    delay(2);
   }
 }
 }

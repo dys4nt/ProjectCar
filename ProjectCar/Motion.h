@@ -61,21 +61,29 @@ constexpr uint16_t TURN_90_MS = 900;      // PWM 150에서 실측한 초기 90�
 constexpr uint8_t TURN_AVG_SAMPLES = 5;   // 방향·출력별로 보관할 최근 정상 회전 수
 static_assert(TURN_AVG_SAMPLES >= 2 && TURN_AVG_SAMPLES <= 10, "Check turn history size");
 constexpr uint16_t TURN_DROPOUT_MS = 8;  // 회전 중 중앙 센서의 짧은 신호 누락 허용
-// run1 회전 실패 시 현재 방향을 기준으로 ±8°, ±16°, ±24°까지 제자리 탐색한다.
-constexpr uint8_t TURN_SEARCH_TRIES = 3;     // 0이면 추가 탐색 끄기
-constexpr uint8_t TURN_SEARCH_STEP_DEG = 8;  // 한 번 더 시도할 때마다 넓히는 각도
-static_assert(TURN_SEARCH_STEP_DEG > 0 &&
-              uint16_t(TURN_SEARCH_TRIES) * TURN_SEARCH_STEP_DEG <= 45,
-              "Keep the last turn search within 45 degrees");
+// run1 회전 후 선이 보일 때까지 좌우로 반복한다. 각도는 목표 방향 기준 편측 범위다.
+constexpr uint8_t TURN_SEARCH_STEP_DEG = 8;
+constexpr uint8_t TURN_SEARCH_MAX_DEG = 48;  // 좌우 90도 회전과 첫 유턴 공통
+static_assert(TURN_SEARCH_STEP_DEG > 0 && TURN_SEARCH_STEP_DEG <= TURN_SEARCH_MAX_DEG &&
+              TURN_SEARCH_MAX_DEG <= 48, "Check run1 search angles");
 // run1 막다른 길 전용. 아래 시간은 정지 시간을 제외한 회전 시작 시점 기준이다.
 constexpr int UTURN_PWM = 170;              // 유턴 및 복귀선 중앙 정렬 전용
-constexpr uint16_t UTURN_MIN_MS = 160UL * TURN_90_MS / 90;  // 초기 160도 상당, 기본 1,600 ms
-constexpr uint16_t UTURN_TIMEOUT_MS = 3600;  // 복귀선 탐색 한도
-constexpr uint16_t UTURN_EDGE_GRACE_MS = 600;  // 한도 직전 선을 감지한 경우에만 추가 허용
+constexpr uint16_t UTURN_TIMEOUT_MS = 3600;  // 첫 유턴 판정 한도. 이후에는 계속 좌우 탐색
+constexpr uint8_t FIRST_U_PASSES = 3;        // 첫 유턴 판정 중 방향 전환 횟수
 constexpr uint16_t UTURN_DROPOUT_MS = 20;   // 유턴 중 센서 신호가 잠깐 끊기는 경우
+// 첫 T자 위 막다른 길 전용. 각도는 회전 시간으로 추정하며 정렬은 A1으로 확인한다.
+constexpr uint8_t FIRST_U_MIN_DEG = 172;    // 첫 회전에서 일반적인 복귀선 중심의 예상 하한
+constexpr uint8_t FIRST_U_MAX_DEG = 196;    // 일반 탐색 상한
+constexpr uint8_t FIRST_U_SLOW_PCT = 80;    // 선행 센서와 테이프 폭으로 확인할 수 있는 최저 상대 속도(%)
+constexpr uint16_t FIRST_U_BRAKE_MS = 50;  // 역방향 정렬 전에 관성이 가라앉도록 제동
+constexpr uint8_t FIRST_T_SEARCH_DEG = 35;  // 복귀한 T자에서 직진선을 찾을 범위
+static_assert(FIRST_U_MIN_DEG > 150 && FIRST_U_MIN_DEG < 180 &&
+              FIRST_U_MAX_DEG > 180 && FIRST_U_MAX_DEG < 210 &&
+              FIRST_U_SLOW_PCT >= 75 && FIRST_U_SLOW_PCT <= 100 &&
+              FIRST_T_SEARCH_DEG < 45, "Check first T turn limits");
 static_assert(UTURN_PWM > 0 && UTURN_PWM <= 255, "Check U-turn PWM");
-static_assert(TURN_90_MS > 0 && UTURN_MIN_MS < 2UL * TURN_90_MS &&
-              UTURN_MIN_MS < UTURN_TIMEOUT_MS && UTURN_DROPOUT_MS < UTURN_EDGE_GRACE_MS,
+static_assert(TURN_90_MS > 0 && 2UL * TURN_90_MS * SPIN_PWM / UTURN_PWM < UTURN_TIMEOUT_MS &&
+              UTURN_DROPOUT_MS < UTURN_TIMEOUT_MS,
               "Check dead-end turn timing");
 constexpr uint16_t PARK_DRIVE_MS = 1250;  // 주차장 입구 교차로 중심부터 뒷바퀴가 들어갈 때까지
 constexpr uint16_t PARK_END_MS = 200;     // 주차 테이프 끝에서 허용할 마지막 직진 시간
@@ -105,7 +113,10 @@ void begin(DriveLogger logger = nullptr);
 LineReading readLine();  // 원시값과 검정 판정은 같은 세 번의 ADC 측정에서 얻는다.
 uint8_t lineMask();  // 좌=4, 중=2, 우=1
 bool approachLine();  // 첫 검은 선까지 양쪽 바퀴를 같은 기본 PWM으로 구동
-Arrival followToNode(bool deadEnds, bool guard = false, bool afterStraight = false);
+Arrival followToNode(bool deadEnds, bool guard = false, bool afterStraight = false,
+                     bool firstReturn = false);
+bool turnAtFirstEnd(bool left, int16_t &recenterMs);
+bool findFirstStraight();
 bool advanceBeforeLeft();  // 미로에서 좌회전할 때만 회전축을 조금 더 전진시킨다.
 enum TurnKind : uint8_t { LEFT_90, RIGHT_90, MAZE_180, GRID_180 };
 struct TurnStats {
@@ -114,8 +125,10 @@ struct TurnStats {
 };
 TurnStats turnStats(TurnKind kind);
 void resetTurnTimings();
-// +1 우회전, -1 좌회전, 2 유턴, 0 직진. mazeEnd는 미로 끝에서만 유턴 재탐색을 허용한다.
-bool turn(int8_t quarters, bool mazeEnd = false);
-bool recoverTurn();  // 미로 회전 실패 후 제자리에서 중앙선 재탐색
+// +1 우회전, -1 좌회전, 2 격자 유턴, 0 직진. run1의 유턴은 turnAtFirstEnd만 담당한다.
+// run1에서 90도 정렬 실패 시 목표 방향까지 남은 시간(시계 방향이 양수)을 돌려준다.
+bool turn(int8_t quarters, int16_t *recenterMs = nullptr);
+// 실패한 회전의 PWM으로 목표 방향에 복귀한 뒤, 선을 찾거나 취소될 때까지 탐색한다.
+bool recoverTurn(int16_t recenterMs, bool uTurn);
 bool park();  // 주차장 입구 교차로 중심에서 주차장 쪽으로 정렬한 후 호출
 }

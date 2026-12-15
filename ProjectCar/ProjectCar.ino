@@ -16,19 +16,44 @@
 #ifndef USE_LIGHT_SENSOR
 bool manualCover = false;                      // 모듈 미장착 시 cover / clear로 시험
 #endif
-const uint8_t STOP_LED = 11;                   // 원격 stop에서 켜고 start에서 끈다.
+const uint8_t STOP_LED = 11;                   // 대기 중에는 부팅·BT 수신, 주행 중에는 원격 정지 표시
 #ifdef USE_LIGHT_SENSOR
-constexpr bool USE_LCD = LIGHT_PIN != SDA && LIGHT_PIN != SCL;
+constexpr bool USE_LCD = ENABLE_LCD && LIGHT_PIN != SDA && LIGHT_PIN != SCL;
 #else
-constexpr bool USE_LCD = true;
+constexpr bool USE_LCD = ENABLE_LCD;
 #endif
 const uint8_t BT_RX = 9, BT_TX = 8;            // HC-06 TXD → D9, RXD ← D8
-const uint8_t LCD_ADDRESS = 0x27;
 const uint16_t COMMAND_GAP_MS = 50;            // 앱이 줄바꿈 없이 보낼 때
 const uint16_t RESULT_PAGE_MS = 3500;
 
-LiquidCrystal_I2C lcd(LCD_ADDRESS, 16, 2);
+LiquidCrystal_I2C *lcd = nullptr;
+uint8_t lcdAddress = 0;
+const __FlashStringHelper *lcdError = nullptr;
 SoftwareSerial bluetooth(BT_RX, BT_TX);
+uint32_t btRxBytes = 0, idleLedAt = 0;
+bool idleLedOn = false;
+
+// SoftwareSerial은 한 글자를 보내는 동안 수신할 수 없다. 한 줄을 RAM에 담아 나눠 보낸다.
+class MazeLogTx : public Print {
+  uint8_t row[64];  // 최대 62바이트, CRLF 포함
+  uint8_t sent = 0, used = 0;
+public:
+  size_t write(uint8_t c) override {
+    if (used >= sizeof(row)) return 0;
+    row[used++] = c;
+    return 1;
+  }
+  bool pending() const { return sent < used; }
+  void sendByte() {
+    bluetooth.write(row[sent++]);
+    if (sent == used) sent = used = 0;
+  }
+  // 주행 종료 시 제동한 뒤에만 남은 줄을 완성해 종료 사유와 섞이지 않게 한다.
+  void finish() {
+    while (pending()) sendByte();
+  }
+};
+MazeLogTx mazeLog;
 
 enum Mode { IDLE, MAZE, LINK, GRID, PARK_ONLY };
 Mode mode = IDLE;
@@ -36,7 +61,7 @@ bool launchPending = false, cancelled = false;
 bool remoteHold = false, shadeHold = false, clockHeld = false;
 bool findingTurnLine = false;
 uint32_t heldSince = 0, pausedMs = 0;
-bool shadeArmed = true, lastDark = false;
+bool shadeArmed = false, lastDark = false;
 uint32_t lightChangedAt = 0;
 int lastLight = -1;
 uint32_t lastMazeLog = 0;
@@ -58,17 +83,67 @@ uint32_t pageSince = 0;
 uint8_t wallsFound = 0, objectsFound = 0;
 char order[5] = {};
 
-void screen(const __FlashStringHelper *top, const __FlashStringHelper *bottom) {
-  if (!USE_LCD) {
-    Serial.print(top);
-    Serial.write(' ');
-    Serial.println(bottom);
-    return;
+// I2C가 응답하지 않아도 UART 명령을 계속 처리한다. 부팅 때만 주소를 찾는다.
+bool lcdTimeout() {
+#if defined(ARDUINO_ARCH_AVR) || defined(WIRE_HAS_TIMEOUT)
+  if (Wire.getWireTimeoutFlag()) {
+    lcd = nullptr;
+    lcdError = F("I2C_ERR");
+    return true;
   }
-  lcd.clear();
-  lcd.print(top);
-  lcd.setCursor(0, 1);
-  lcd.print(bottom);
+#endif
+  return false;
+}
+
+// LCD 라이브러리는 쓰기 실패를 보고하지 않는다. 긴 화면 갱신 전에는 선택한 주소만 확인한다.
+bool displayAvailable() {
+  if (!lcd) return false;
+  Wire.beginTransmission(lcdAddress);
+  const uint8_t error = Wire.endTransmission();
+  if (lcdTimeout()) return false;
+  if (!error) return true;
+  lcd = nullptr;
+  lcdError = error == 2 ? F("NONE") : F("I2C_ERR");
+  return false;
+}
+
+void beginDisplay() {
+  if (!USE_LCD) { lcdError = F("OFF"); return; }
+  Wire.begin();
+#if defined(ARDUINO_ARCH_AVR) || defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(3000, true);
+#endif
+  // 주소에만 응답하는지 확인한다. 여러 개가 응답하면 임의로 데이터를 쓰지 않는다.
+  for (uint8_t n = 0; n < 16; ++n) {
+    const uint8_t addr = (n < 8 ? 0x20 : 0x38) + (n & 7);
+    if (LCD_ADDRESS && addr != LCD_ADDRESS) continue;
+    Wire.beginTransmission(addr);
+    const uint8_t error = Wire.endTransmission();
+    if (lcdTimeout()) return;
+    if (error == 2) continue;  // 주소에 대한 NACK
+    if (error) { lcdError = F("I2C_ERR"); return; }
+    if (lcdAddress) { lcdError = F("MULTI"); return; }
+    lcdAddress = addr;
+  }
+  if (!lcdAddress) { lcdError = F("NONE"); return; }
+  static LiquidCrystal_I2C display(lcdAddress, 16, 2);
+  display.init();
+  if (lcdTimeout()) return;
+  display.backlight();
+  if (!lcdTimeout()) lcd = &display;
+}
+
+void screen(const __FlashStringHelper *top, const __FlashStringHelper *bottom) {
+  if (displayAvailable()) {
+    lcd->clear();
+    lcd->print(top);
+    lcd->setCursor(0, 1);
+    lcd->print(bottom);
+    if (!lcdTimeout()) return;
+  }
+  Serial.print(top);
+  Serial.write(' ');
+  Serial.println(bottom);
 }
 
 void showMaze() {
@@ -108,6 +183,7 @@ void trip(const __FlashStringHelper *reason) {
   if (cancelled) return;                       // 최초 원인을 보존한다.
   cancelled = true;
   displayResults = false;
+  mazeLog.finish();
   Serial.println(reason);
   screen(F("Stopped"), reason);
   bluetooth.println(reason);
@@ -129,24 +205,27 @@ bool coverIsDark() {
 #endif
 }
 
-// 이미 읽은 센서와 실제 바퀴 명령을 한 줄로 묶는다. USB TX 공간이 부족하면 다음 루프에 재시도한다.
+// 새 측정은 직진을 벗어났을 때만 만든다. 직진으로 돌아와도 보내던 한 줄은 끝낸다.
 void logMazeDrive(const __FlashStringHelper *phase, const Motion::LineReading *sample,
                   int left, int right) {
   if (!MAZE_LOG_INTERVAL_MS || mode != MAZE || clockHeld || cancelled) return;
   const uint32_t now = millis();
-  // 최대 62바이트(10자리 ms, 4자리 ADC, 4글자 상태, 부호 포함 PWM, CRLF).
-  if (now - lastMazeLog < MAZE_LOG_INTERVAL_MS || Serial.availableForWrite() < 62) return;
-  lastMazeLog = now;
-  const Motion::LineReading line = sample ? *sample : Motion::readLine();
-  Serial.print(F("t=")); Serial.print(now);
-  Serial.write(' '); Serial.print(phase);
-  Serial.print(F(" IR=")); Serial.print(line.value[0]);
-  Serial.write('/'); Serial.print(line.value[1]);
-  Serial.write('/'); Serial.print(line.value[2]);
-  Serial.print(F(" m=")); Serial.print(line.mask);
-  Serial.print(F(" A3=")); Serial.print(lastLight);
-  Serial.print(F(" P=")); Serial.print(left);
-  Serial.write('/'); Serial.println(right);
+  if (phase && !mazeLog.pending() && now - lastMazeLog >= MAZE_LOG_INTERVAL_MS) {
+    lastMazeLog = now;
+    const Motion::LineReading line = sample ? *sample : Motion::readLine();
+    mazeLog.print(F("t=")); mazeLog.print(now);
+    mazeLog.write(' '); mazeLog.print(phase);
+    mazeLog.print(F(" IR=")); mazeLog.print(line.value[0]);
+    mazeLog.write('/'); mazeLog.print(line.value[1]);
+    mazeLog.write('/'); mazeLog.print(line.value[2]);
+    mazeLog.print(F(" m=")); mazeLog.print(line.mask);
+    mazeLog.print(F(" A3=")); mazeLog.print(lastLight);
+    mazeLog.print(F(" P=")); mazeLog.print(left);
+    mazeLog.write('/'); mazeLog.println(right);
+  }
+  if (btInput.used || btInput.overflow || now - btInput.lastByte < 8) return;
+  for (uint8_t i = 0; i < 2 && mazeLog.pending() && !bluetooth.available(); ++i)
+    mazeLog.sendByte();
 }
 
 void checkShade() {
@@ -181,25 +260,26 @@ void writeSet(Print &out, uint8_t bits, uint8_t count, char first) {
 }
 
 void showResultPage() {
-  if (!USE_LCD) return;  // results()에서 도로·물체·최단경로를 시리얼로 출력한다.
-  lcd.clear();
+  if (!displayAvailable()) return;  // results()에서 도로·물체·최단경로를 시리얼로 출력한다.
+  lcd->clear();
   if (routePage) {
     if (order[0]) {
-      lcd.print(F("BFS"));
+      lcd->print(F("BFS"));
       for (uint8_t i = 0; i < 4; ++i) {
-        lcd.write(' ');
-        lcd.write(order[i]);
+        lcd->write(' ');
+        lcd->write(order[i]);
       }
     } else {
-      lcd.print(F("Check scan"));
+      lcd->print(F("Check scan"));
     }
-    lcd.setCursor(0, 1);
-    lcd.print(manualResult ? F("Manual input") : F("Parked"));
+    lcd->setCursor(0, 1);
+    lcd->print(manualResult ? F("Manual input") : F("Parked"));
   } else {
-    writeSet(lcd, wallsFound, 7, '1');
-    lcd.setCursor(0, 1);
-    writeSet(lcd, objectsFound, 8, 'A');
+    writeSet(*lcd, wallsFound, 7, '1');
+    lcd->setCursor(0, 1);
+    writeSet(*lcd, objectsFound, 8, 'A');
   }
+  lcdTimeout();
   pageSince = millis();
 }
 
@@ -255,7 +335,7 @@ void arm(Mode selected) {
   displayResults = false;
   launchPending = true;
   covers = 0;
-  shadeArmed = true;
+  shadeArmed = false;  // 유턴과 두 번째 우회전을 마친 뒤에만 암막을 센다.
 #ifndef USE_LIGHT_SENSOR
   manualCover = false;
 #endif
@@ -264,6 +344,7 @@ void arm(Mode selected) {
   lightChangedAt = millis();
   lastMazeLog = millis() - MAZE_LOG_INTERVAL_MS;
   pausedMs = 0;
+  idleLedOn = false;
   digitalWrite(STOP_LED, LOW);
   if (selected == MAZE) {
     showMaze();
@@ -280,6 +361,26 @@ void printTurnTiming(Print &out, const __FlashStringHelper *label, Motion::TurnK
   out.print(F(" avg=")); out.print(stats.averageMs);
   out.print(F(" target=")); out.print(stats.targetMs);
   out.println(F(" ms"));
+}
+
+// 대기 중에만 짧게 켠다. 명령으로 해석되지 않은 Bluetooth 바이트도 눈으로 확인할 수 있다.
+void pulseIdleLed() {
+  idleLedAt = millis();
+  idleLedOn = true;
+  digitalWrite(STOP_LED, HIGH);
+}
+
+void reportLink(Stream &port) {
+  const bool detected = displayAvailable();
+  port.print(&port == &bluetooth ? F("PONG BT LCD=") : F("PONG USB LCD="));
+  if (detected) {
+    port.print(F("0x"));
+    port.print(lcdAddress, HEX);
+  } else {
+    port.print(lcdError);
+  }
+  port.print(F(" BT_RX="));
+  port.println(btRxBytes);
 }
 
 void dispatch(char *command, Stream &port) {
@@ -307,7 +408,11 @@ void dispatch(char *command, Stream &port) {
     }
     return;
   }
-  if (strcmp(command, "run1") == 0) arm(MAZE);
+  if (strcmp(command, "?") == 0 || strcmp(command, "ping") == 0) reportLink(port);
+  else if (&port == &Serial && strcmp(command, "btcheck") == 0) {
+    bluetooth.println(F("BT TEST"));
+    Serial.println(F("BT TEST sent"));
+  } else if (strcmp(command, "run1") == 0) arm(MAZE);
   else if (strcmp(command, "run2") == 0) arm(LINK);
   else if (strcmp(command, "run3") == 0) arm(GRID);
   else if (strcmp(command, "park") == 0) arm(PARK_ONLY);
@@ -342,7 +447,7 @@ void dispatch(char *command, Stream &port) {
     port.print(F(" front(cm)=")); port.print(frontCm);
     port.print(F(" right(cm)=")); port.println(rightCm);
   } else {
-    port.println(F("run1 run2 run3 park read turns turns reset solve"));
+    port.println(F("ping run1 run2 run3 park read turns turns reset solve"));
   }
 }
 
@@ -358,9 +463,14 @@ void finishCommand(Stream &port, Receiver &rx) {
 void pollPort(Stream &port, Receiver &rx) {
   for (uint8_t i = 0; i < 32 && port.available(); ++i) {
     int c = port.read();
+    if (c < 0) break;
+    if (&rx == &btInput) {
+      ++btRxBytes;
+      if (mode == IDLE) pulseIdleLed();
+    }
+    rx.lastByte = millis();
     if (c == '\n' || c == '\r') finishCommand(port, rx);
-    else if (c >= 0) {
-      rx.lastByte = millis();
+    else {
       if (c == 0 || rx.used == sizeof(rx.text) - 1) rx.overflow = true;
       else if (!rx.overflow) rx.text[rx.used++] = (c >= 'A' && c <= 'Z') ? c + 32 : c;
     }
@@ -385,53 +495,86 @@ bool serviceMotion() {
   } while (true);
 }
 
+// 현재 동작 안에서 복구한다. 선을 다시 찾기 전에는 경로의 다음 단계로 넘어가지 않는다.
+bool recoverMazeTurn(int16_t recenterMs, bool uTurn) {
+  if (cancelled) return false;
+  findingTurnLine = true;
+  showMaze();
+  const bool recovered = Motion::recoverTurn(recenterMs, uTurn);
+  findingTurnLine = false;
+  if (recovered) showMaze();
+  return recovered;
+}
+
 bool runMaze() {
+  // 한 칸은 직선 주행 끝에서 실행할 동작이다. SHADE는 다음 직선에서 암막을 한 번 확인한다.
+  // 유턴 직후에는 차체가 암막에 닿을 때 앞 센서가 아직 복귀 T자를 처리 중일 수 있다.
+  enum Action : int8_t { LEFT90 = -1, RIGHT90 = 1, END180, RETURN_T, THROUGH, SHADE };
+  static const Action route[] = {
+    LEFT90, END180, SHADE, RETURN_T,     // 출발점 쪽 가지를 지나 직진
+    THROUGH, RIGHT90, LEFT90, LEFT90,   // 첫 암막 아래쪽의 첫 갈림길은 직진
+    THROUGH, LEFT90, LEFT90, RIGHT90,   // 하단 가운데 갈림길도 직진
+    SHADE, LEFT90                       // 두 번째 암막을 지나 구간 2로 진입
+  };
   if (WHITE_FLOOR_TEST && !Motion::approachLine()) return false;
   bool afterStraight = false;
-  while (serviceMotion()) {
-    Motion::Arrival arrival = Motion::followToNode(true, false, afterStraight);
+  for (Action action : route) {
+    if (action == SHADE) {
+      shadeArmed = true;
+      lightChangedAt = millis();  // 회전 중의 어두운 시간은 포함하지 않는다.
+      continue;
+    }
+    if (!serviceMotion()) return false;
+    const bool returning = action == RETURN_T;
+    const Motion::Arrival arrival = Motion::followToNode(true, false, afterStraight, returning);
     if (arrival == Motion::LEG_TIMEOUT) { trip(F("Maze timeout")); return false; }
     if (arrival == Motion::NO_START_LINE) { trip(F("Start line lost")); return false; }
     if (arrival == Motion::FAILED) return false;
-    const bool leavingMaze = arrival == Motion::JUNCTION && covers == 2;
-    int8_t turn = 2;
-    if (arrival == Motion::JUNCTION) {
-      bool preferLeft = covers != 1;
-      if (preferLeft && Motion::leftExit) turn = -1;
-      else if (!preferLeft && Motion::rightExit) turn = 1;
-      else if (Motion::straightExit) turn = 0;
-      else if (Motion::leftExit) turn = -1;
-      else if (Motion::rightExit) turn = 1;
-      // 두 번째 암막 북쪽의 T자에서 왼쪽(서쪽)이 구간 2로 나가는 길이다.
-      if (leavingMaze && turn != -1) { trip(F("Maze exit?")); return false; }
-      // 첫 암막을 벗어나 교차로 하나를 지난 뒤에 두 번째 암막을 인식한다.
-      if (covers == 1 && !shadeHold) shadeArmed = true;
+    if (shadeArmed && !returning) {
+      trip(covers == 0 ? F("Shade 1 missed") : F("Shade 2 missed"));
+      return false;
     }
-    // 정면 T자에서는 양쪽으로 모두 제동한 자리에서 회전한다. 구간 2로 나가는 T자도 같다.
+
+    // 센서는 예정된 출구가 있는지만 확인한다. 다른 출구를 택하거나 단계를 건너뛰지 않는다.
+    afterStraight = returning || action == THROUGH;
+    if (afterStraight) {
+      if (!Motion::straightExit && !(returning && Motion::findFirstStraight())) {
+        trip(returning ? F("T straight lost") : F("Straight lost"));
+        return false;
+      }
+      continue;
+    }
+    int16_t recenterMs = 0;
+    if (action == END180) {
+      // 막다른 길을 비스듬히 지나면 한쪽 가지로 보이기도 한다.
+      if (Motion::straightExit || (Motion::leftExit && Motion::rightExit)) {
+        trip(F("Expected end"));
+        return false;
+      }
+      if (!Motion::turnAtFirstEnd(Motion::leftExit, recenterMs) &&
+          !recoverMazeTurn(recenterMs, true)) return false;
+      continue;
+    }
+    const bool left = action == LEFT90;
+    if (arrival != Motion::JUNCTION || !(left ? Motion::leftExit : Motion::rightExit)) {
+      trip(left ? F("Left missing") : F("Right missing"));
+      return false;
+    }
     const bool tee = Motion::leftExit && Motion::rightExit && !Motion::straightExit;
-    if (turn == -1 && !tee && !Motion::advanceBeforeLeft()) return false;
-    // 막다른 길 끝을 비스듬히 지나면 한쪽 출구만 있는 ㄱ자로 보일 수 있다.
-    const bool mazeEnd = !leavingMaze && (arrival == Motion::DEAD_END ||
-        (!Motion::straightExit && Motion::leftExit != Motion::rightExit));
-    if (!Motion::turn(turn, mazeEnd)) {
-      if (cancelled || turn == 0 || !Motion::TURN_SEARCH_TRIES) return false;
-      findingTurnLine = true;
-      showMaze();
-      const bool recovered = Motion::recoverTurn();
-      findingTurnLine = false;
-      if (!recovered) return false;
-      showMaze();
-    }
-    if (leavingMaze) return true;
-    afterStraight = turn == 0;
+    if (left && !tee && !Motion::advanceBeforeLeft()) return false;
+    if (!Motion::turn(action, &recenterMs) && !recoverMazeTurn(recenterMs, false)) return false;
   }
-  return false;
+  return covers == 2;
 }
 
 void runCourse() {
   if (cancelled) return;
   if (mode == MAZE) {
-    if (!runMaze()) { trip(F("Turn line lost")); return; }
+    if (!runMaze()) {
+      if (!cancelled) trip(F("Maze incomplete"));
+      return;
+    }
+    mazeLog.finish();
     mode = LINK;
     screen(F("2  Bluetooth"), F("stop / start"));
   }
@@ -466,20 +609,20 @@ void setup() {
   digitalWrite(STOP_LED, LOW);
   Serial.begin(9600);
   bluetooth.begin(9600);
-  if (USE_LCD) {
-    Wire.begin();
-#if defined(ARDUINO_ARCH_AVR) || defined(WIRE_HAS_TIMEOUT)
-    Wire.setWireTimeout(3000, true);
-#endif
-    lcd.init();
-    lcd.backlight();
-  }
+  beginDisplay();
   if (AUTO_RUN1_ON_BOOT) arm(MAZE);
-  else screen(F("Ready"), F("run1 run2 run3"));
+  else {
+    screen(F("Ready"), F("run1 run2 run3"));
+    pulseIdleLed();
+  }
 }
 
 void loop() {
   pollCommands();
+  if (idleLedOn && millis() - idleLedAt >= 300) {
+    idleLedOn = false;
+    digitalWrite(STOP_LED, LOW);
+  }
   if (launchPending) {
     launchPending = false;
     runCourse();
@@ -487,7 +630,7 @@ void loop() {
     digitalWrite(STOP_LED, LOW);
     mode = IDLE;
   }
-  if (USE_LCD && displayResults && millis() - pageSince >= RESULT_PAGE_MS) {
+  if (lcd && displayResults && millis() - pageSince >= RESULT_PAGE_MS) {
     routePage = !routePage;
     showResultPage();
   }
