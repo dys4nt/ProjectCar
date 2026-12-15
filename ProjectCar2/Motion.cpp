@@ -232,16 +232,17 @@ enum SearchResult : uint8_t { FOUND, NO_LINE, INTERRUPTED };
 
 SearchResult sweepForLine(int firstSpin, uint8_t degrees, bool guard, bool &waitForWhite) {
   // 한쪽 끝 → 반대쪽 끝 → 시작 방향. 선을 찾지 못해도 전진하지 않는다.
-  const uint32_t swing = uint32_t(TURN_90_MS) * degrees / 90;
-  uint32_t hitAt = 0;
+  // 한 번의 탐색은 수 초 이내다. 16비트 시계가 넘어가도 차이만 계산한다.
+  const uint16_t swing = uint32_t(TURN_90_MS) * degrees / 90;
+  uint16_t hitAt = 0;
   bool hit = false;
   for (uint8_t leg = 0; leg < 3; ++leg) {
     const int spin = leg == 1 ? -firstSpin : firstSpin;
-    const uint32_t duration = leg == 1 ? swing * 2 : swing;
-    const uint32_t start = motionTime();
+    const uint16_t duration = leg == 1 ? swing * 2 : swing;
+    const uint16_t start = motionTime();
     for (;;) {
       if (!permitted(guard)) return INTERRUPTED;
-      const uint32_t now = motionTime();
+      const uint16_t now = motionTime();
       const LineReading line = readLine();
       if (!(line.mask & CENTER)) {
         waitForWhite = false;
@@ -249,9 +250,9 @@ SearchResult sweepForLine(int firstSpin, uint8_t degrees, bool guard, bool &wait
       } else if (!waitForWhite) {
         if (!hit) hitAt = now;
         hit = true;
-        if (now - hitAt >= CENTER_STABLE_MS) { stop(); return FOUND; }
+        if (uint16_t(now - hitAt) >= CENTER_STABLE_MS) { stop(); return FOUND; }
       }
-      if (now - start >= duration) break;
+      if (uint16_t(now - start) >= duration) break;
       drive(spin, -spin, 0, F("FIND"), &line);
     }
   }
@@ -291,15 +292,15 @@ SearchResult alignTurn(int spin, uint16_t halfWidthMs, uint16_t dropout, uint16_
 // 제동 후 관성으로 다시 벗어났거나 한순간만 검정이었던 경우에는 탐색을 이어간다.
 SearchResult checkStoppedCenter() {
   const uint32_t stopped = motionTime();
-  uint32_t stableSince = stopped;
+  uint16_t stableSince = 0;
   bool stable = false;
   for (;;) {
     if (!serviceMotion()) return INTERRUPTED;
-    const uint32_t now = motionTime();
+    const uint16_t elapsed = motionTime() - stopped;
     if (!(lineMask() & CENTER)) stable = false;
-    else if (!stable) { stable = true; stableSince = now; }
-    else if (now - stableSince >= CENTER_STABLE_MS) return FOUND;
-    if (now - stopped >= CENTER_STABLE_MS + UTURN_DROPOUT_MS) return NO_LINE;
+    else if (!stable) { stable = true; stableSince = elapsed; }
+    else if (elapsed - stableSince >= CENTER_STABLE_MS) return FOUND;
+    if (elapsed >= CENTER_STABLE_MS + UTURN_DROPOUT_MS) return NO_LINE;
     delay(2);
   }
 }
@@ -616,10 +617,11 @@ bool turnAtFirstEnd(bool left, int16_t &recenterMs) {
   const bool slow = recent > nominal * 110UL / 100;
   const uint32_t ceiling = nominal * (slow ? 125UL : 110UL) / 100;
   target = constrain(target, uint32_t(nominal * 80UL / 100), ceiling);
-  const uint32_t low = target * FIRST_U_MIN_DEG / 180;
-  const uint32_t high = target * FIRST_U_MAX_DEG / 180;
+  // 유턴 한도 안의 상대 시간만 16비트로 보관한다. 절대 시각과 비율 계산은 32비트다.
+  const uint16_t low = target * FIRST_U_MIN_DEG / 180;
+  const uint16_t high = target * FIRST_U_MAX_DEG / 180;
   // A1이 반경 160 mm에서 50 mm를 지나려면 약 18도, 즉 유턴 시간의 약 10%가 걸린다.
-  const uint32_t tapeMs = target * TAPE_WIDTH_MM * 57 / (180UL * LINE_CENTER_AHEAD_MM);
+  const uint16_t tapeMs = target * TAPE_WIDTH_MM * 57 / (180UL * LINE_CENTER_AHEAD_MM);
   const uint32_t slowLimit = target * 103 / FIRST_U_SLOW_PCT;  // 가속·샘플링 여유 3%
   const int spin = left ? -UTURN_PWM : UTURN_PWM;
   // atan(70/160) ≈ 24°, atan(40/160) ≈ 14°. 회전 방향 쪽 센서가 먼저 선에 닿는다.
@@ -638,12 +640,12 @@ bool turnAtFirstEnd(bool left, int16_t &recenterMs) {
     const uint32_t span = reverse ? origin - end : end - origin;
     const uint32_t legStart = motionTime();
     bool cleared = false, hit = false, leadingOn = false;
-    uint32_t hitAt = 0, lastHit = 0, leadAt = 0;
+    uint16_t hitAt = 0, lastHit = 0, leadAt = 0;
     uint16_t gapPct = 0;
     for (;;) {
       if (!serviceMotion()) { stop(); return false; }
       const uint32_t now = motionTime();
-      const uint32_t elapsed = now - legStart;
+      const uint16_t elapsed = now - legStart;
       position = reverse ? origin - elapsed : origin + elapsed;
       // 시간 초과나 정렬 실패 시에도 이미 돈 각도를 다시 돌지 않는다. 시계 방향이 양수다.
       recenterMs = (left ? -1 : 1) * (int16_t(target) - int16_t(position));
@@ -660,7 +662,7 @@ bool turnAtFirstEnd(bool left, int16_t &recenterMs) {
           hitAt = elapsed;
           // 예상 A1 진입각은 180° - 9°. 선행 센서와 A1 간 시간차를 이론값의 %로 환산한다.
           // 같은 선을 지났으면 속도가 바뀌어도 약 100%다. 방향을 바꾼 뒤에는 쓰지 않는다.
-          if (leadAt) gapPct = (hitAt - leadAt) * 17100UL / (hitAt * leadDeg);
+          if (leadAt) gapPct = (hitAt - leadAt) * 17100UL / (uint32_t(hitAt) * leadDeg);
         }
         hit = true;
         lastHit = elapsed;
@@ -687,7 +689,7 @@ bool turnAtFirstEnd(bool left, int16_t &recenterMs) {
         const uint32_t width = lastHit - hitAt;
         const bool broad = 2 * width > 3 * tapeMs;
         const bool regular = complete && !broad;
-        uint32_t mid = hitAt + (regular ? width : tapeMs) / 2;
+        uint16_t mid = hitAt + (regular ? width : tapeMs) / 2;
         // 150도 부근의 가지와 복귀선이 붙어 있으면 180도에 가장 가까운 검정 구간에 맞춘다.
         if (!pass && broad && hitAt + tapeMs < target) {
           const uint32_t wanted = !complete && center ? target * 175 / 180 : target;
@@ -905,22 +907,37 @@ bool recoverTurn(int16_t recenterMs, bool uTurn) {
 }
 
 bool park() {
-  const uint32_t start = motionTime();
-  bool foundTape = false;
-  for (;;) {
-    if (!permitted(true)) return false;
-    const uint32_t elapsed = motionTime() - start;
-    if (elapsed >= PARK_DRIVE_MS) { stop(); return foundTape; }
+  if (!permitted(true)) return false;
+  uint32_t start = motionTime();
+  uint8_t remaining = PARK_RECOVERIES;
+  int lastCorrection = 0;
+  do {
+    const uint16_t elapsed = motionTime() - start;
+    if (elapsed >= PARK_DRIVE_MS) { stop(); return true; }
     const LineReading line = readLine();
     if (line.mask) {
-      foundTape = true;
+      if (line.mask & SIDES) lastCorrection = lineError(line);
       track(line);
-    } else if (foundTape && PARK_DRIVE_MS - elapsed <= PARK_END_MS) {
+    } else if (PARK_DRIVE_MS - elapsed <= PARK_END_MS) {
       drive(DRIVE_PWM, DRIVE_PWM, 0, F("PARK"), &line);
     } else {
+      // 주차선 끝에 도달하기 전의 m=0은 우선 정차해서 재확인한다.
       stop();
-      return false;
+      if (driveLogger) driveLogger(F("PARK_GAP"), &line, 0, 0);
+      if (!remaining) return false;
+      --remaining;
+      const SearchResult still = checkStoppedCenter();
+      if (still == INTERRUPTED) return false;
+      if (still == NO_LINE) {
+        if (findLostLine(lastCorrection, PARK_SEARCH_DEG, true) != FOUND ||
+            checkStoppedCenter() != FOUND) return false;
+      }
+      // 방향이 바뀌었을 수 있으므로 전방을 새로 확인하고 남은 전진 시간만 채운다.
+      Survey::prepareGuard();
+      if (!permitted(true)) return false;
+      start = motionTime() - elapsed;
     }
-  }
+  } while (permitted(true));
+  return false;
 }
 }

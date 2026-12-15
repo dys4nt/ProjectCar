@@ -382,6 +382,6 @@ bool Survey::run(bool parkingOnly, uint8_t &blocked, uint8_t &objects) {
   gridEvent(F("PARK"), car.node, car.heading, 0);
   prepareGuard();
   if (Motion::park()) return true;
-  if (blockedAhead) trip(F("Parking obstacle"));
+  trip(blockedAhead ? F("Parking obstacle") : F("Park line lost"));
   return false;
 }

@@ -84,7 +84,13 @@ void pollPort(Stream &port, Receiver &rx);
 void finishCommand(Stream &port, Receiver &rx);
 void arm(Mode selected);
 
-bool displayResults = false, routePage = false, manualResult = false;
+// 탐색 도중이나 중단 후에도 마지막 실측값을 유지한다. 수동 solve의 표시값과 분리한다.
+uint8_t scanWalls = 0, scanObjects = 0;
+bool haveScan = false, bfsPending = false;
+enum ResultKind : uint8_t { PARKED_RESULT, MANUAL_RESULT, SCAN_RESULT };
+bool results(uint8_t walls, uint8_t objects, ResultKind kind);
+ResultKind resultKind = PARKED_RESULT;
+bool displayResults = false, routePage = false;
 uint32_t pageSince = 0;
 uint8_t wallsFound = 0, objectsFound = 0;
 char order[5] = {};
@@ -236,6 +242,11 @@ void logDrive(const __FlashStringHelper *phase, const Motion::LineReading *sampl
   const uint16_t interval = grid ? GRID_LOG_INTERVAL_MS : MAZE_LOG_INTERVAL_MS;
   if (!interval || (!grid && mode != MAZE) || clockHeld || cancelled) return;
   const uint32_t now = millis();
+  // 주차 중 선을 놓쳐 제동한 순간의 측정값은 100 ms 사이에 발생해도 남긴다.
+  if (!left && !right) {
+    mazeLog.finish();
+    lastMazeLog = now - interval;
+  }
   if (phase && !mazeLog.pending() && now - lastMazeLog >= interval) {
     lastMazeLog = now;
     const Motion::LineReading line = sample ? *sample : Motion::readLine();
@@ -306,7 +317,8 @@ void showResultPage() {
       lcd->print(F("Check scan"));
     }
     lcd->setCursor(0, 1);
-    lcd->print(manualResult ? F("Manual input") : F("Parked"));
+    lcd->print(resultKind == MANUAL_RESULT ? F("Manual input") :
+               resultKind == SCAN_RESULT ? F("Run3 result") : F("Parked"));
   } else {
     writeSet(*lcd, wallsFound, 7, '1');
     lcd->setCursor(0, 1);
@@ -322,18 +334,18 @@ void printResults(Print &out) {
   out.print(F("  BFS: ")); out.println(order[0] ? order : "?");
 }
 
-bool results(uint8_t walls, uint8_t objects, bool manual) {
+bool results(uint8_t walls, uint8_t objects, ResultKind kind) {
   char route[5];
-  if (!Grid::solve(walls, objects, route) && manual) return false;
+  if (!Grid::solve(walls, objects, route) && kind == MANUAL_RESULT) return false;
   strcpy(order, route);
   wallsFound = walls;
   objectsFound = objects;
-  manualResult = manual;
+  resultKind = kind;
   displayResults = true;
-  routePage = manual;
+  routePage = kind != PARKED_RESULT;
   showResultPage();
   printResults(Serial);
-  if (!manual) printResults(bluetooth);
+  if (kind != MANUAL_RESULT) printResults(bluetooth);
   return true;
 }
 
@@ -360,7 +372,7 @@ void manualSolve(char *command, Stream &port) {
   if (!readSet(roads, 2, '1', '7', walls) || !readSet(sites, 4, 'a', 'h', objects) ||
       strtok_r(nullptr, " \t", &context)) {
     port.println(F("Use: solve 14 BDEH"));
-  } else if (!results(walls, objects, true)) {
+  } else if (!results(walls, objects, MANUAL_RESULT)) {
     port.println(F("Unreachable"));
   } else {
     port.print(F("BFS ")); port.println(order);
@@ -369,6 +381,8 @@ void manualSolve(char *command, Stream &port) {
 
 void arm(Mode selected) {
   mode = selected;
+  scanWalls = scanObjects = 0;
+  haveScan = selected == GRID;
   Survey::frontCm = Survey::rightCm = -2;
   cancelled = false;
   displayResults = false;
@@ -426,7 +440,16 @@ void dispatch(char *command, Stream &port) {
   while (*command == ' ' || *command == '\t') ++command;
   size_t n = strlen(command);
   while (n && (command[n-1] == ' ' || command[n-1] == '\t')) command[--n] = 0;
-  if (!n) return;
+  if (!n || bfsPending) return;
+  if (strcmp(command, "bfs") == 0) {
+    if (haveScan) {
+      // 중첩된 주행·센서 호출에서 먼저 빠져나온 다음 loop에서 BFS 메모리를 쓴다.
+      Motion::stop();
+      cancelled = true;
+      bfsPending = true;
+    } else if (mode == IDLE) port.println(F("No scan"));
+    return;
+  }
   if (mode != IDLE) {
     if (strcmp(command, "abort") == 0) {
       trip(F("Aborted"));
@@ -486,7 +509,7 @@ void dispatch(char *command, Stream &port) {
     port.print(F(" front(cm)=")); port.print(frontCm);
     port.print(F(" right(cm)=")); port.println(rightCm);
   } else {
-    port.println(F("ping run1 run2 run3 park read turns turns reset solve"));
+    port.println(F("ping run1 run2 run3 park read turns turns reset solve bfs"));
   }
 }
 
@@ -636,8 +659,8 @@ void runCourse() {
   mazeLog.finish();
   bluetooth.println(parkingOnly ? F("GRID PARK") : F("GRID SCAN"));
   screen(F("3  Grid"), parkingOnly ? F("Finding parking") : F("Scanning"));
-  uint8_t walls = 0, objects = 0;
-  if (!Survey::run(parkingOnly, walls, objects)) {
+  haveScan = !parkingOnly;
+  if (!Survey::run(parkingOnly, scanWalls, scanObjects)) {
     trip(F("Survey stopped")); return;
   }
   Motion::stop();
@@ -649,7 +672,7 @@ void runCourse() {
     if (!serviceMotion()) return;
   }
   if (parkingOnly) screen(F("Parked"), F("Parking only"));
-  else results(walls, objects, false);
+  else results(scanWalls, scanObjects, PARKED_RESULT);
 }
 
 void setup() {
@@ -682,6 +705,11 @@ void loop() {
     Motion::stop();
     digitalWrite(STOP_LED, LOW);
     mode = IDLE;
+  }
+  if (bfsPending) {
+    bfsPending = false;
+    mazeLog.finish();
+    results(scanWalls, scanObjects, SCAN_RESULT);
   }
   if (lcd && displayResults && millis() - pageSince >= RESULT_PAGE_MS) {
     routePage = !routePage;

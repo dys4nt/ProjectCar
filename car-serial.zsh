@@ -46,7 +46,7 @@ while true; do
   fi
   # 로그 송신 중에도 보드가 먼저 수신 대기로 전환하도록 빈 줄을 보낸다.
   case ${line:l} in
-    stop|start|abort) print -rn -- $'\n\n\n\n\n\n\n\n' >&3 || break ;;
+    stop|start|p|d|abort) print -rn -- $'\n\n\n\n\n\n\n\n' >&3 || break ;;
   esac
   print -r -- "$line" >&3 || break
 done

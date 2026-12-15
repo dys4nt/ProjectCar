@@ -92,6 +92,10 @@ static_assert(TURN_90_MS > 0 && 2UL * TURN_90_MS * SPIN_PWM / UTURN_PWM < UTURN_
               "Check dead-end turn timing");
 constexpr uint16_t PARK_DRIVE_MS = 1250;  // 주차장 입구 교차로 중심부터 뒷바퀴가 들어갈 때까지
 constexpr uint16_t PARK_END_MS = 200;     // 주차 테이프 끝에서 허용할 마지막 직진 시간
+constexpr uint8_t PARK_SEARCH_DEG = 18;   // 주차 진입 방향을 기준으로 좌우 탐색 범위
+constexpr uint8_t PARK_RECOVERIES = 3;    // 주차 한 번에 허용하는 선 끊김 복구 횟수
+static_assert(PARK_END_MS < PARK_DRIVE_MS && PARK_SEARCH_DEG > 0 && PARK_SEARCH_DEG < 45,
+              "Check parking limits");
 constexpr uint16_t END_CONFIRM_MS = 140;  // 일반 직선에서 세 센서가 모두 흰색이면 제자리 탐색
 // 유효한 왼쪽 코너 후보만 이 시간만큼 기다린다. 일반 막다른 길은 END_CONFIRM_MS를 쓴다.
 constexpr uint16_t MAZE_LEFT_GAP_MS = uint32_t(MAZE_CORNER_GAP_MS) * LINE_LEFT_MM / LINE_RIGHT_MM;
