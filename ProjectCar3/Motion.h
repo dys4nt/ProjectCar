@@ -112,7 +112,7 @@ constexpr uint16_t GRID_EARLY_MS = 20;  // 십자 도착 시 제동만 앞당긴
 constexpr uint16_t GRID_BRAKE_ARRIVAL_MS = 320;  // 양쪽 가지 감지 후 제자리 복구를 허용할 최소 전진 시간
 constexpr uint8_t GRID_SEARCH_DEG = 36;  // 격자 직진·진입 한도, 회전 후의 기본 한도
 constexpr uint8_t GRID_BASE_PAIRS = 2;   // 이 폭으로 양쪽 끝을 두 번 확인한 뒤에만 확대
-constexpr uint8_t GRID_WIDE_DEG = 60;    // 회전 복구 전용. 인접한 90도 도로까지는 돌지 않는다.
+constexpr uint8_t GRID_WIDE_DEG = 90;    // 구간 3 확대 탐색의 한쪽 최대 각도. 마지막 단계는 84° → 90°
 constexpr uint8_t GRID_RETRY_PWM = 168;  // 회전 복구 시작·방향 반전 직후의 출력
 constexpr uint8_t GRID_RETRY_MS = 60;    // 0이면 반전 시에도 일반 회전 출력 유지
 constexpr uint8_t GRID_STEP_DEG = 8;  // 미로의 탐색 간격과 별개
@@ -120,7 +120,7 @@ constexpr uint8_t GRID_LOCAL_DEG = 3 * GRID_STEP_DEG;  // 회전 실패 지점�
 static_assert(GRID_ENTRY_MS + GRID_EARLY_MS < AXLE_MIN_MS && GRID_SEARCH_DEG >= STRAIGHT_SEARCH_STEP_DEG &&
               GRID_STEP_DEG > 0 && GRID_LOCAL_DEG < GRID_SEARCH_DEG && GRID_LOCAL_DEG <= 24 &&
               GRID_SEARCH_DEG < 45 && GRID_BASE_PAIRS > 0 &&
-              GRID_SEARCH_DEG <= GRID_WIDE_DEG && GRID_WIDE_DEG <= 60, "Check grid search angles");
+              GRID_SEARCH_DEG <= GRID_WIDE_DEG && GRID_WIDE_DEG <= 90, "Check grid search angles");
 constexpr uint16_t GRID_ARM_WINDOW_MS = 100;  // 십자에서 좌·우 센서가 검출되는 최대 시간차
 constexpr uint16_t GRID_RIGHT_CONFIRM_MS = 48;  // C와 R이 같은 직선을 읽을 수 있을 때의 확인 시간
 // 구간 3 직각 회전은 양쪽 바퀴가 반대 방향으로 같은 크기로 가속한다. 저속 정렬은 유턴도 공유한다.
