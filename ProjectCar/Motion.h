@@ -38,6 +38,11 @@ constexpr int MAZE_STEER_LIMIT = 85;          // 한쪽만 검정일 때 바퀴�
 constexpr int MAZE_CENTER_LIMIT = 35;         // 중앙도 검정이거나 모두 흰색일 때의 보정 한도
 constexpr uint16_t MAZE_BRANCH_MS = 48;       // 중앙과 같은 쪽 센서가 함께 검정인 최소 시간
 constexpr uint16_t MAZE_RIGHT_BRANCH_MS = MAZE_BRANCH_MS + (RIGHT_OVERLAPS ? 10 : 0);
+// 첫 암막 직후 왼쪽 갈림길을 직진한 다음에만 적용한다. 실측 C/R = 534/600.
+constexpr int FIRST_RIGHT_CONTRAST = 220;  // 각 센서의 검정 기준 대비 최소 여유 (기본 ADC 420 이상)
+constexpr uint16_t FIRST_RIGHT_CONFIRM_MS = 24;
+static_assert(FIRST_RIGHT_CONTRAST > 0 && FIRST_RIGHT_CONFIRM_MS > 0 &&
+              FIRST_RIGHT_CONFIRM_MS <= MAZE_RIGHT_BRANCH_MS, "Check first right turn");
 constexpr uint16_t MAZE_BRANCH_LEAD_MS = 75;  // 한쪽 단독 감지 후 분기로 볼 수 있는 중앙 합류 시한
 constexpr uint16_t MAZE_CORNER_GAP_MS = 90;   // 한쪽 검정 이후 ㄱ자 확정 전 중앙 복귀 대기
 constexpr int MAZE_LEFT_HOLD_PWM = 70;        // 왼쪽만 본 뒤 센서 사이에서 유지할 보정량의 상한
@@ -114,7 +119,7 @@ LineReading readLine();  // 원시값과 검정 판정은 같은 세 번의 ADC 
 uint8_t lineMask();  // 좌=4, 중=2, 우=1
 bool approachLine();  // 첫 검은 선까지 양쪽 바퀴를 같은 기본 PWM으로 구동
 Arrival followToNode(bool deadEnds, bool guard = false, bool afterStraight = false,
-                     bool firstReturn = false);
+                     bool firstReturn = false, bool firstRight = false);
 bool turnAtFirstEnd(bool left, int16_t &recenterMs);
 bool findFirstStraight();
 bool advanceBeforeLeft();  // 미로에서 좌회전할 때만 회전축을 조금 더 전진시킨다.

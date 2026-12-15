@@ -144,15 +144,22 @@ namespace {
 // 한쪽 센서만으로 회전을 결정하지 않는다. 보정 중 중앙으로 복귀하면 후보를 버린다.
 struct MazeMark {
   uint8_t sides = 0, initialBranch = 0;
-  uint32_t firstAt = 0, mixedAt = 0;
+  uint32_t firstAt = 0, mixedAt = 0, firstRightAt = 0;
   int centerPeak = 0, rightPeak = 0;
   bool fromCenter = false, mixed = false, strong = false, sawCenter = false;
+  bool firstRightPair = false;
 
   bool crossingLeftGap() const {
     return LEFT_HAS_GAP && sides == LEFT && !sawCenter;
   }
 
-  void observe(const LineReading &line) {
+  void observe(const LineReading &line, uint32_t now, bool firstRight) {
+    // 오른쪽과 중앙 모두 선명한 동안만 연속 시간을 잰다. 약한 겹침과 짧은 잡음은 제외한다.
+    const bool pair = firstRight && line.mask == (CENTER | RIGHT) &&
+                      line.contrast(1) >= FIRST_RIGHT_CONTRAST &&
+                      line.contrast(2) >= FIRST_RIGHT_CONTRAST;
+    if (pair && !firstRightPair) firstRightAt = now;
+    firstRightPair = pair;
     if (line.mask != initialBranch) initialBranch = 0;
     // C는 직진 구간, R은 지금 선을 밟은 구간 안에서만 최대 대비를 갱신한다.
     if (line.mask == CENTER && line.contrast(1) > centerPeak) centerPeak = line.contrast(1);
@@ -204,10 +211,11 @@ struct MazeMark {
     if (line.contrast(1) + line.contrast(arms == LEFT ? 0 : 2) >= centerPeak) strong = true;
     // 한쪽만 오래 읽은 뒤 중앙이 뒤늦게 들어오면 이탈에서 복귀 중이다.
     // 직전 교차로를 직진한 시점에 이미 다음 가지 위였다면 남은 구간만 확인할 수 있다.
+    if (mixedAt - firstAt > MAZE_BRANCH_LEAD_MS) return false;
+    if (firstRightPair && now - firstRightAt >= FIRST_RIGHT_CONFIRM_MS) return true;
     const uint16_t confirmMs = initialBranch ? CORNER_SIDE_MS :
                                (arms == RIGHT ? MAZE_RIGHT_BRANCH_MS : MAZE_BRANCH_MS);
-    if (!strong || mixedAt - firstAt > MAZE_BRANCH_LEAD_MS || now - mixedAt < confirmMs)
-      return false;
+    if (!strong || now - mixedAt < confirmMs) return false;
     return arms != RIGHT || rightBranch(line);
   }
 };
@@ -296,15 +304,17 @@ SearchResult checkStoppedCenter() {
   }
 }
 
-// 첫 유턴 직후 오른쪽 가지는 출발점으로 이어진다. 이 가지 위에서 우측으로 끌리지 않게 한다.
-int mazeSteer(const LineReading &line, bool firstReturn) {
+// 복귀 T자를 직진하거나 첫 우회전 축을 맞추는 동안 오른쪽 가지에 끌리지 않게 한다.
+int mazeSteer(const LineReading &line, bool holdRight) {
   const int correction = line.mazeCorrection();
-  if (firstReturn && (line.mask & RIGHT) && correction < 0) return 0;
+  if (holdRight && (line.mask & RIGHT) && correction < 0) return 0;
   return correction;
 }
 
+enum class JunctionKind : uint8_t { Normal, ReturnT, FirstRight };
+
 Arrival centerJunction(uint32_t firstSideAt, uint8_t seenSides, bool requireCross, bool guard,
-                       bool timingTape = true, bool firstReturn = false) {
+                       bool timingTape = true, JunctionKind kind = JunctionKind::Normal) {
   // 가지 판정 전까지 MAZE_EDGE_PWM으로 온 거리를 DRIVE_PWM 기준 시간으로 환산한다.
   const uint32_t leadMs = requireCross ? 0 :
       (motionTime() - firstSideAt) * (MAZE_EDGE_PWM - DRIVE_PWM) / DRIVE_PWM;
@@ -379,9 +389,11 @@ Arrival centerJunction(uint32_t firstSideAt, uint8_t seenSides, bool requireCros
     }
     // 가지를 통과한 뒤에도 정렬이 끝날 때까지 직진선의 편차를 계속 보정한다.
     const bool steer = !requireCross && (!onArms || !(line.mask & SIDES));
-    const int correction = steer ? mazeSteer(line, firstReturn) : 0;
+    const int correction = steer ? mazeSteer(line, kind != JunctionKind::Normal) : 0;
+    // 센서 후보는 로그 간격보다 짧을 수 있어, 확정 후 축을 맞추는 동안 R1을 표시한다.
+    const __FlashStringHelper *phase = kind == JunctionKind::FirstRight ? F("R1") : F("JCT");
     drive(DRIVE_PWM - correction, DRIVE_PWM + correction, requireCross ? 0 : MAZE_MIN_PWM,
-          tee ? F("TEE") : F("JCT"), &line);
+          tee ? F("TEE") : phase, &line);
   }
 }
 }
@@ -408,10 +420,10 @@ bool approachLine() {
   return false;
 }
 
-Arrival followToNode(bool deadEnds, bool guard, bool afterStraight, bool firstReturn) {
+Arrival followToNode(bool deadEnds, bool guard, bool afterStraight, bool firstReturn, bool firstRight) {
   // 오른쪽에 출발점이 있는 복귀 T자 다음은 왼쪽 갈림길이다.
   // 그 사이 C와 R이 직선에 함께 걸쳐도 같은 오른쪽 가지를 두 번 세지 않는다.
-  const bool fromRight = deadEnds && afterStraight && rightExit && straightExit && !leftExit;
+  const bool fromRight = deadEnds && afterStraight && !firstRight && rightExit && straightExit && !leftExit;
   leftExit = straightExit = rightExit = false;
   const uint32_t start = motionTime();
   const uint16_t timeLimit = deadEnds ? MAZE_LEG_TIMEOUT_MS : LEG_TIMEOUT_MS;
@@ -435,7 +447,7 @@ Arrival followToNode(bool deadEnds, bool guard, bool afterStraight, bool firstRe
       maze.initialBranch = line.mask;
       maze.centerPeak = line.contrast(1);
     }
-    maze.observe(line);
+    maze.observe(line, now, firstRight);
     if (line.mask & CENTER) {
       tracked = true;
       lastCenter = now;
@@ -446,8 +458,12 @@ Arrival followToNode(bool deadEnds, bool guard, bool afterStraight, bool firstRe
     const bool departed = tracked && ((deadEnds && (afterStraight || firstReturn)) ||
                                       now - start >= DEPART_MS);
     if (departed && deadEnds) {
-      if (!leavingRight && maze.confirmed(line, now, lastCenter, blank, blankAt))
-        return centerJunction(maze.firstAt, maze.sides, false, guard, !maze.initialBranch, firstReturn);
+      if (!leavingRight && maze.confirmed(line, now, lastCenter, blank, blankAt)) {
+        JunctionKind kind = JunctionKind::Normal;
+        if (firstReturn) kind = JunctionKind::ReturnT;
+        else if (firstRight && maze.sides == RIGHT) kind = JunctionKind::FirstRight;
+        return centerJunction(maze.firstAt, maze.sides, false, guard, !maze.initialBranch, kind);
+      }
     } else if (departed) {
       // 격자에서는 양쪽 가지가 모두 검출된 십자 교차로만 허용한다.
       const bool mixed = sides && (line.mask & CENTER) && (sides != RIGHT || maze.rightBranch(line));
@@ -475,7 +491,7 @@ Arrival followToNode(bool deadEnds, bool guard, bool afterStraight, bool firstRe
     if (line.mask) {
       blank = false;
       if (deadEnds) {
-        lastCorrection = mazeSteer(line, firstReturn);
+        lastCorrection = mazeSteer(line, firstReturn || maze.firstRightPair);
         const bool correcting = sides || abs(lastCorrection) > MAZE_STRAIGHT_LIMIT;
         const int speed = correcting ? MAZE_EDGE_PWM : MAZE_DRIVE_PWM;
         drive(speed - lastCorrection, speed + lastCorrection, MAZE_MIN_PWM,

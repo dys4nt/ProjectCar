@@ -48,7 +48,7 @@ public:
     bluetooth.write(row[sent++]);
     if (sent == used) sent = used = 0;
   }
-  // 주행 종료 시 제동한 뒤에만 남은 줄을 완성해 종료 사유와 섞이지 않게 한다.
+  // 제동 후 남은 측정값을 먼저 보내 모드 전환이나 종료 사유와 섞이지 않게 한다.
   void finish() {
     while (pending()) sendByte();
   }
@@ -242,6 +242,9 @@ void checkShade() {
     shadeArmed = false;
     ++covers;
     syncHold();
+    // 고정 경로의 모드 경계는 암막 진입이 확정되는 시점이다. 재개할 때는 반복하지 않는다.
+    mazeLog.finish();
+    bluetooth.println(covers == 1 ? F("MODE LFS -> RFS") : F("MODE RFS -> LFS"));
   } else if (!dark && shadeHold && now - lightChangedAt >= LIGHT_STABLE_MS) {
     shadeHold = false;
     syncHold();
@@ -526,7 +529,9 @@ bool runMaze() {
     }
     if (!serviceMotion()) return false;
     const bool returning = action == RETURN_T;
-    const Motion::Arrival arrival = Motion::followToNode(true, false, afterStraight, returning);
+    // 첫 암막 뒤 왼쪽 가지를 직진한 다음의 우회전만 짧은 C+R 신호를 따로 확인한다.
+    const bool firstRight = action == RIGHT90 && afterStraight && covers == 1;
+    const Motion::Arrival arrival = Motion::followToNode(true, false, afterStraight, returning, firstRight);
     if (arrival == Motion::LEG_TIMEOUT) { trip(F("Maze timeout")); return false; }
     if (arrival == Motion::NO_START_LINE) { trip(F("Start line lost")); return false; }
     if (arrival == Motion::FAILED) return false;
@@ -561,6 +566,8 @@ bool runMaze() {
       return false;
     }
     const bool tee = Motion::leftExit && Motion::rightExit && !Motion::straightExit;
+    // 첫 우회전은 직진로에 난 오른쪽 가지다. 그 다음 정면 T자에서 대신 돌지 않는다.
+    if (firstRight && tee) { trip(F("Right 1 missed")); return false; }
     if (left && !tee && !Motion::advanceBeforeLeft()) return false;
     if (!Motion::turn(action, &recenterMs) && !recoverMazeTurn(recenterMs, false)) return false;
   }
@@ -570,6 +577,7 @@ bool runMaze() {
 void runCourse() {
   if (cancelled) return;
   if (mode == MAZE) {
+    bluetooth.println(F("MODE LFS"));
     if (!runMaze()) {
       if (!cancelled) trip(F("Maze incomplete"));
       return;
